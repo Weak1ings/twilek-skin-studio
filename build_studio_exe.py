@@ -1,0 +1,86 @@
+#!/usr/bin/env python3
+"""
+build_studio_exe - package the Twi'lek Skin Studio as a self-contained program: tools/Twilek Skin Studio/TwilekSkinStudio.exe
+
+  python tools/build_studio_exe.py            (needs _studio_build/venv: python -m venv _studio_build/venv; pip install numpy scipy pillow PySide6 pyinstaller)
+
+Result (this folder is also what the 'Skin Kit' option of the installer copies to <mod>/tools/Twilek Skin Studio):
+  TwilekSkinStudio.exe + _internal/   the program with Python, numpy, scipy, Pillow, PySide6 and PyNifly inside (nothing to install)
+  data/                               the original Twi'lek head (before the ear reshape) and the lekku layout; everything else comes from the Twi'lek Race 2.0 install
+  bin/texconv.exe                     Microsoft DirectXTex texconv (MIT licence) for writing the .dds files
+  resources/layers/                   transparent PNG layers for people who prefer an image editor to the Studio
+  work/                               the only place the program writes to besides your output folder (settings, the vanilla heads read from your BSA, ear masks)
+  README - Twilek Skin Studio.txt
+"""
+import os, shutil, subprocess, sys
+
+HERE = os.path.dirname(os.path.abspath(__file__)); ROOT = os.path.normpath(os.path.join(HERE, ".."))
+BUILD = os.path.join(ROOT, "_studio_build"); VENV_PY = os.path.join(BUILD, "venv", "Scripts", "python.exe")
+APPDIR = os.path.join(HERE, "Twilek Skin Studio")
+SRC_STUDIO = os.path.join(HERE, "skin_studio"); SRC_FACE = os.path.join(HERE, "twilek_face_tool")
+TEXCONV_CANDIDATES = [r"E:/Modlists/JOJ/mods/VRAMr/VRAMr/tools/texconv.exe"]
+EXCLUDES = ["tkinter", "matplotlib", "pytest", "IPython", "PySide6.QtWebEngineCore", "PySide6.QtWebEngineWidgets", "PySide6.QtWebEngineQuick", "PySide6.QtPdf", "PySide6.QtPdfWidgets", "PySide6.Qt3DCore", "PySide6.Qt3DRender",
+            "PySide6.QtQuick", "PySide6.QtQml", "PySide6.QtMultimedia", "PySide6.QtCharts", "PySide6.QtDataVisualization", "PySide6.QtNetwork", "PySide6.QtSql", "PySide6.QtSvg", "PySide6.QtTest", "PySide6.QtDesigner"]
+
+
+def build_exe():
+    dist = os.path.join(BUILD, "dist"); work = os.path.join(BUILD, "pyi_work")
+    for d in (dist, work):
+        if os.path.exists(d): shutil.rmtree(d)
+    pyn = os.path.join(SRC_FACE, "pynlib")
+    cmd = [VENV_PY, "-m", "PyInstaller", "--noconfirm", "--clean", "--windowed", "--name", "TwilekSkinStudio", "--distpath", dist, "--workpath", work, "--specpath", BUILD,
+           "--paths", SRC_STUDIO, "--paths", SRC_FACE,
+           "--add-data", "%s%s%s" % (pyn, os.pathsep, "pynlib"), "--add-binary", "%s%s%s" % (os.path.join(pyn, "NiflyDLL.dll"), os.pathsep, ".")]
+    for e in EXCLUDES: cmd += ["--exclude-module", e]
+    cmd += [os.path.join(SRC_STUDIO, "studio_app.py")]
+    print(" ".join(cmd)); subprocess.check_call(cmd)
+    return os.path.join(dist, "TwilekSkinStudio")
+
+
+def data_files(app):
+    """data/: only what the Twi'lek Race 2.0 install does not have. The lekku meshes, the lekku color + normal maps and the installed heads are read from the install
+    (the Studio is installed with the mod, <mod>/tools/Twilek Skin Studio)."""
+    d = os.path.join(app, "data"); os.makedirs(d, exist_ok=True)
+    shutil.copyfile(os.path.join(ROOT, "_CONVERTED_BACKUP", "meshes", "Twilek", "Twi'lekFHead.nif"), os.path.join(d, "Twi'lekFHead.nif"))   # the head BEFORE the ear reshape (the Studio reshapes it)
+    sys.path.insert(0, SRC_FACE); import lekku_uv as LU
+    for sex in ("female", "male"): shutil.copyfile(LU.PLAN_FILE % sex, os.path.join(d, os.path.basename(LU.PLAN_FILE % sex)))   # the lekku layout (lekku_uv): pieces for the detail synthesis
+    print("data: original head + %s" % ", ".join(os.path.basename(LU.PLAN_FILE % s) for s in ("female", "male")))
+    bin_ = os.path.join(app, "bin"); os.makedirs(bin_, exist_ok=True)
+    tc = next((p for p in TEXCONV_CANDIDATES if os.path.exists(p)), None)
+    if not tc: raise SystemExit("texconv.exe not found in: %s" % TEXCONV_CANDIDATES)
+    shutil.copyfile(tc, os.path.join(bin_, "texconv.exe"))
+    open(os.path.join(bin_, "texconv - LICENSE.txt"), "w", encoding="utf8").write(
+        "texconv.exe is part of Microsoft DirectXTex (https://github.com/microsoft/DirectXTex), released under the MIT licence:\n"
+        "Copyright (c) Microsoft Corporation. Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files, to deal in the software\n"
+        "without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the software. The software is provided \"as is\",\n"
+        "without warranty of any kind.\n")
+
+
+def layers_and_readme(app):
+    sys.path.insert(0, HERE)
+    import make_skin_kit as K, studio_readme
+    import tempfile
+    res = os.path.join(app, "resources"); os.makedirs(res, exist_ok=True)
+    w = tempfile.mkdtemp(prefix="studio_layers_")
+    try: K.layers(res, w)
+    finally: shutil.rmtree(w, ignore_errors=True)
+    os.makedirs(os.path.join(app, "work"), exist_ok=True)
+    open(os.path.join(app, "README - Twilek Skin Studio.txt"), "w", encoding="utf8").write(studio_readme.TEXT)
+
+
+def main():
+    if not os.path.exists(VENV_PY): raise SystemExit("build environment missing: " + VENV_PY)
+    built = build_exe()
+    if os.path.exists(APPDIR): shutil.rmtree(APPDIR)
+    shutil.copytree(built, APPDIR)
+    data_files(APPDIR); layers_and_readme(APPDIR)
+    size = sum(os.path.getsize(os.path.join(dp, f)) for dp, dn, fs in os.walk(APPDIR) for f in fs)
+    print("built %s (%.0f MB)" % (APPDIR, size / 1e6))
+    r = subprocess.run([os.path.join(APPDIR, "TwilekSkinStudio.exe"), "--selftest"], cwd=APPDIR, timeout=300)
+    st = os.path.join(APPDIR, "work", "selftest.txt")
+    print(open(st, encoding="utf8").read() if os.path.exists(st) else "no selftest output")
+    print("selftest exit code", r.returncode)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,51 @@
+# Twi'lek Skin Studio repository: this folder holds the whole mod's build tools; ONLY the Skin Studio and the modules it uses are tracked (whitelist).
+/*
+!/.gitignore
+!/README.md
+
+# the Studio itself (+ its development test scripts _*.py)
+!/skin_studio/
+/skin_studio/*
+!/skin_studio/*.py
+
+# packaging of the Studio
+!/build_studio_exe.py
+!/studio_readme.py
+!/zip_studio.py
+!/make_skin_kit.py
+!/esp_patch.py
+!/facegen_refresh.py
+
+# the shared modules the Studio imports
+!/twilek_face_tool/
+/twilek_face_tool/*
+!/twilek_face_tool/bsa_extract.py
+!/twilek_face_tool/lekku_color.py
+!/twilek_face_tool/lekku_detail.py
+!/twilek_face_tool/lekku_pose.py
+!/twilek_face_tool/lekku_snap.py
+!/twilek_face_tool/lekku_styles.py
+!/twilek_face_tool/lekku_tex.py
+!/twilek_face_tool/lekku_uv.py
+!/twilek_face_tool/make_hd_head.py
+!/twilek_face_tool/male_lekku.py
+!/twilek_face_tool/nif_strip.py
+!/twilek_face_tool/refine.py
+!/twilek_face_tool/twilek_ear_detect.py
+!/twilek_face_tool/twilek_face_tool.py
+!/twilek_face_tool/twilek_skin_match.py
+
+# the lekku layout the Studio ships (data/lekku_layout_v*.json)
+!/twilek_face_tool/data/
+/twilek_face_tool/data/*
+!/twilek_face_tool/data/lekku_layout_v7_*.json
+
+# PyNifly (vendored: the Studio reads and writes NIFs with it)
+!/twilek_face_tool/pynlib/
+/twilek_face_tool/pynlib/**/__pycache__/
+
+# never: sync-client conflict copies, caches
+*(# Name clash*
+*(# Edit conflict*
+__pycache__/
+*.pyc
