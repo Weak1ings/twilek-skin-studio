@@ -25,6 +25,13 @@ python skin_studio/studio_app.py
 
 `TWILEK_MOD` stands in for the install the packaged program sits in.
 
+## Licence
+
+GNU General Public License v3.0 (see `LICENSE`). The Studio uses PyNifly (BadDogSkyrim, GPL-3.0), vendored unmodified in `twilek_face_tool/pynlib`
+(PyNifly 29.1.0, its Python package `pyn` and `NiflyDLL.dll`). The packaged program also bundles Python, numpy, scipy, Pillow, PySide6 (LGPL-3.0)
+and texconv (MIT): see `THIRD-PARTY-NOTICES.txt`. Every packaged Studio carries `LICENSE.txt`, the notices and its source code
+(`source/Twilek Skin Studio - source code.zip`, made by `build_studio_exe.py`).
+
 ## Notes
 
-This repository tracks only the Studio part of the project's `tools/` folder (whitelist in `.gitignore`). PyNifly is by BadDog (Bad-Dog-Skyrim/PyNifly); check its licence before publishing this repository.
+This repository tracks only the Studio part of the project's `tools/` folder (whitelist in `.gitignore`).

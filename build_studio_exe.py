@@ -68,12 +68,26 @@ def layers_and_readme(app):
     open(os.path.join(app, "README - Twilek Skin Studio.txt"), "w", encoding="utf8").write(studio_readme.TEXT)
 
 
+def licence_and_source(app):
+    """GPL-3.0 (PyNifly is GPL-3.0, so the packaged Studio is too): LICENSE.txt, THIRD-PARTY-NOTICES.txt and the corresponding source code -
+    every file the Studio's git repository tracks, as it is in the working tree the exe was built from -> source/Twilek Skin Studio - source code.zip"""
+    import zipfile
+    shutil.copyfile(os.path.join(HERE, "LICENSE"), os.path.join(app, "LICENSE.txt")); shutil.copyfile(os.path.join(HERE, "THIRD-PARTY-NOTICES.txt"), os.path.join(app, "THIRD-PARTY-NOTICES.txt"))
+    r = subprocess.run(["git", "-C", HERE, "ls-files", "-z"], capture_output=True)
+    if r.returncode != 0: raise SystemExit("the source zip needs the Studio's git repository (git ls-files failed): " + r.stderr.decode(errors="replace"))
+    files = [f for f in r.stdout.decode("utf-8").split("\0") if f]
+    sd = os.path.join(app, "source"); os.makedirs(sd, exist_ok=True); zp = os.path.join(sd, "Twilek Skin Studio - source code.zip")
+    with zipfile.ZipFile(zp, "w", zipfile.ZIP_DEFLATED) as z:
+        for f in files: z.write(os.path.join(HERE, f), "twilek-skin-studio/" + f)
+    print("source: %d files -> %s (%.1f MB)" % (len(files), zp, os.path.getsize(zp) / 1e6))
+
+
 def main():
     if not os.path.exists(VENV_PY): raise SystemExit("build environment missing: " + VENV_PY)
     built = build_exe()
     if os.path.exists(APPDIR): shutil.rmtree(APPDIR)
     shutil.copytree(built, APPDIR)
-    data_files(APPDIR); layers_and_readme(APPDIR)
+    data_files(APPDIR); layers_and_readme(APPDIR); licence_and_source(APPDIR)
     size = sum(os.path.getsize(os.path.join(dp, f)) for dp, dn, fs in os.walk(APPDIR) for f in fs)
     print("built %s (%.0f MB)" % (APPDIR, size / 1e6))
     r = subprocess.run([os.path.join(APPDIR, "TwilekSkinStudio.exe"), "--selftest"], cwd=APPDIR, timeout=300)

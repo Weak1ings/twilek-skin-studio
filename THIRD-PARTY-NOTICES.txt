@@ -1,0 +1,19 @@
+Twi'lek Skin Studio - licence and third-party notices
+=====================================================
+
+The Twi'lek Skin Studio is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License,
+version 3, as published by the Free Software Foundation (see LICENSE.txt). It is distributed WITHOUT ANY WARRANTY; without even the implied
+warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+Copyright (C) 2026 the Twi'lek Race 2.0 authors.
+
+Corresponding source code: 'source/Twilek Skin Studio - source code.zip' in this folder (the Studio and every module it uses, plus the
+build script build_studio_exe.py that makes TwilekSkinStudio.exe with PyInstaller).
+
+Third-party components in TwilekSkinStudio.exe and _internal/
+  * PyNifly 29.1.0 by BadDogSkyrim (https://github.com/BadDogSkyrim/PyNifly) - GNU GPL v3. Used unmodified: the Python package 'pyn' and
+    NiflyDLL.dll (built from PyNifly's nifly sources). The source code of that release is available from the PyNifly repository; the 'pyn'
+    package is also in the source zip above.
+  * Python (Python Software Foundation License), numpy and scipy (BSD 3-Clause), Pillow (MIT-CMU), PySide6 / Qt for Python (GNU LGPL v3;
+    the Qt and PySide6 libraries are separate files in _internal/ and can be replaced by compatible versions), PyInstaller bootloader
+    (GNU GPL v2 with the PyInstaller bootloader exception). Their licence files are in _internal/ next to each package.
+  * texconv.exe (bin/) - Microsoft DirectXTex, MIT licence (bin/texconv - LICENSE.txt).

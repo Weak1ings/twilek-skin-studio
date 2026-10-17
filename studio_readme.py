@@ -54,8 +54,13 @@ WITHOUT THE PROGRAM: resources/layers/ (female only)
                                  where "face mean color" is the average RGB of the central face area (25-80% height, 25-75% width). Keep its alpha, save as FemaleLekku.dds (BC7).
                                  The male: MaleLekku.dds and malehead.dds.
 
+LICENCE
+  The Twi'lek Skin Studio is free software under the GNU General Public License v3 (LICENSE.txt), because it is built with PyNifly (GPL v3).
+  Its complete source code is in source/Twilek Skin Studio - source code.zip. Third-party components and their licences: THIRD-PARTY-NOTICES.txt.
+
 FILES IN THIS FOLDER
   TwilekSkinStudio.exe, _internal/   the program (Python, numpy, scipy, Pillow, PySide6 and PyNifly are inside)
+  LICENSE.txt, THIRD-PARTY-NOTICES.txt, source/   the licence, the third-party notices and the program's source code
   data/                              the original Twi'lek head (before the ear reshape; the program reshapes it) and the lekku layout
   bin/texconv.exe                    Microsoft DirectXTex texconv (MIT licence, see bin/texconv - LICENSE.txt)
   resources/layers/                  the layers above

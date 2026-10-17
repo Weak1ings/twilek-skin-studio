@@ -2,6 +2,8 @@
 /*
 !/.gitignore
 !/README.md
+!/LICENSE
+!/THIRD-PARTY-NOTICES.txt
 
 # the Studio itself (+ its development test scripts _*.py)
 !/skin_studio/
