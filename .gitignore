@@ -4,6 +4,8 @@
 !/README.md
 !/LICENSE
 !/THIRD-PARTY-NOTICES.txt
+!/third_party/
+!/docs/
 
 # the Studio itself (+ its development test scripts _*.py)
 !/skin_studio/

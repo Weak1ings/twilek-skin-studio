@@ -1,0 +1,11 @@
+PyNifly 29.1.0 - the source of the NiflyDLL.dll that the Twi'lek Skin Studio bundles
+=====================================================================================
+
+From:    https://github.com/BadDogSkyrim/PyNifly, tag V29.1.0 (commit 650375a514961354177b67280eb2d6bc9d531f84, 2026-10-04)
+Licence: GNU GPL v3 (LICENSE in this folder). Author: BadDogSkyrim.
+Taken:   NiflyDLL/ (the DLL's own code and build files; the CMake scratch folder NiflyDLL/out/ is left out), LICENSE, README.md. Unmodified.
+         The Python part of PyNifly ('pyn') is in twilek_face_tool/pynlib/pyn, also unmodified.
+The DLL file itself is the one in the PyNifly 29.1.0 release (io_scene_nifly.zip), used unmodified.
+
+NiflyDLL links the nifly library (NiflyDLL/CMakeLists.txt: add_subdirectory(external/nifly); the Visual Studio project: ..\..\Nifly).
+The V29.1.0 tag does not pin a nifly revision; see ../nifly/ for the nifly source.
