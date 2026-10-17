@@ -13,6 +13,8 @@ Third-party components in TwilekSkinStudio.exe and _internal/
   * PyNifly 29.1.0 by BadDogSkyrim (https://github.com/BadDogSkyrim/PyNifly) - GNU GPL v3. Used unmodified: the Python package 'pyn' and
     NiflyDLL.dll (built from PyNifly's nifly sources). The source of NiflyDLL.dll (PyNifly's NiflyDLL project, tag V29.1.0) is in
     third_party/PyNifly-29.1.0 of the source zip and of https://github.com/Weak1ings/twilek-skin-studio; the 'pyn' package is in the source zip too.
+  * nifly (ousnius and contributors; BadDogSkyrim's fork) - GNU GPL v3: the NIF library compiled into NiflyDLL.dll. Source: third_party/nifly
+    (BadDogSkyrim/nifly at commit cca0a770, the last before the PyNifly 29.1.0 release; see third_party/nifly/SOURCE.txt).
   * Python (Python Software Foundation License), numpy and scipy (BSD 3-Clause), Pillow (MIT-CMU), PySide6 / Qt for Python (GNU LGPL v3;
     the Qt and PySide6 libraries are separate files in _internal/ and can be replaced by compatible versions), PyInstaller bootloader
     (GNU GPL v2 with the PyInstaller bootloader exception). Their licence files are in _internal/ next to each package.

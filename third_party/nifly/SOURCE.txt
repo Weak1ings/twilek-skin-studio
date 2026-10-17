@@ -1,0 +1,12 @@
+nifly - the NIF library compiled into NiflyDLL.dll (Twi'lek Skin Studio, via PyNifly 29.1.0)
+=============================================================================================
+
+From:    https://github.com/BadDogSkyrim/nifly (BadDogSkyrim's fork of https://github.com/ousnius/nifly), commit cca0a770094bb962fb28ea1fec5ea903e68fda8e
+         (2026-09-14, "Fix NiString::Read truncating at embedded null bytes (#66)").
+Licence: GNU GPL v3 (LICENSE in this folder). Authors: ousnius and contributors; fork by BadDogSkyrim.
+Taken:   the library (include/, src/, external/), its build files (CMakeLists.txt, cmake/, xmake.lua), LICENSE, README.md, CONTRIBUTING.md. Unmodified.
+         Left out: tests/ (unit tests and their sample NIF files; not part of the library).
+
+Which revision: PyNifly's tag V29.1.0 does not pin a nifly revision (its .gitmodules names SK83RJOSH/nifly, unchanged since 2022, and the tag has
+no submodule entry). PyNifly's Visual Studio project builds against a sibling 'Nifly' checkout; this is the last commit of BadDogSkyrim/nifly
+before the PyNifly 29.1.0 release (2026-10-04), the closest match to the source the bundled NiflyDLL.dll was built from.
