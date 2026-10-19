@@ -129,9 +129,8 @@ class ShellField:
         self.SP, self.SN, self.legacy = SP, SN, legacy; self.tree = cKDTree(SP)
 
     def query(self, pos, nh):
-        d, ix = self.tree.query(pos)
-        if self.legacy: return d, self.SN[ix]
-        dk, ik = self.tree.query(pos, k=8); w = np.exp(-(dk / SEAM_SIGMA) ** 2) + 1e-12
+        if self.legacy: d, ix = self.tree.query(pos, workers=-1); return d, self.SN[ix]
+        dk, ik = self.tree.query(pos, k=8, workers=-1); d = dk[:, 0]; w = np.exp(-(dk / SEAM_SIGMA) ** 2) + 1e-12          # all cores; the nearest of the 8 is the nearest
         w = w * F.sstep(((self.SN[ik] * nh[:, None, :]).sum(-1) + 0.2) / 0.7)          # samples facing away from the head surface count less, softly
         sn = (self.SN[ik] * w[..., None]).sum(1); ln = np.linalg.norm(sn, axis=1, keepdims=True)
         return d, np.where(ln > 1e-9, sn / np.maximum(ln, 1e-9), nh)
@@ -243,9 +242,9 @@ def ear_tris(P, T, infos, rmax=3.8, xmin=3.6, reach=None, lower=None):
         out.append(T[ev[T].all(1)])
     return np.concatenate(out)
 
-def _raster_normals(tris, Nh, UV, H, W, normalize=True):
-    """barycentric-interpolate vertex normals Nh over UV triangles -> (H,W,3) normals and a (H,W) coverage mask"""
-    Nt = np.zeros((H, W, 3), np.float32); mask = np.zeros((H, W), bool); px, py = UV[:, 0] * W, UV[:, 1] * H
+def _raster_normals(tris, Nh, UV, H, W, normalize=True, mask_only=False):
+    """barycentric-interpolate vertex normals Nh over UV triangles -> (H,W,3) normals and a (H,W) coverage mask (mask_only: (None, mask))"""
+    Nt = None if mask_only else np.zeros((H, W, 3), np.float32); mask = np.zeros((H, W), bool); px, py = UV[:, 0] * W, UV[:, 1] * H
     for t in tris:
         x, y = px[t], py[t]; x0, x1 = int(max(0, np.floor(x.min() - 1))), int(min(W - 1, np.ceil(x.max() + 1))); y0, y1 = int(max(0, np.floor(y.min() - 1))), int(min(H - 1, np.ceil(y.max() + 1)))
         gx, gy = np.meshgrid(np.arange(x0, x1 + 1) + .5, np.arange(y0, y1 + 1) + .5); dd = (y[1] - y[2]) * (x[0] - x[2]) + (x[2] - x[1]) * (y[0] - y[2])
@@ -253,6 +252,7 @@ def _raster_normals(tris, Nh, UV, H, W, normalize=True):
         l0 = ((y[1] - y[2]) * (gx - x[2]) + (x[2] - x[1]) * (gy - y[2])) / dd; l1 = ((y[2] - y[0]) * (gx - x[2]) + (x[0] - x[2]) * (gy - y[2])) / dd; l2 = 1 - l0 - l1
         m = (l0 >= -.02) & (l1 >= -.02) & (l2 >= -.02)
         if not m.any(): continue
+        if mask_only: mask[y0:y1 + 1, x0:x1 + 1] |= m; continue
         c0, c1, c2 = [np.clip(a, 0, 1) for a in (l0, l1, l2)]; sm = c0 + c1 + c2; c0, c1, c2 = c0 / sm, c1 / sm, c2 / sm
         nn = (c0[..., None] * Nh[t[0]] + c1[..., None] * Nh[t[1]] + c2[..., None] * Nh[t[2]])[m]
         if normalize: nn /= np.maximum(np.linalg.norm(nn, axis=-1, keepdims=True), 1e-9)
@@ -269,7 +269,7 @@ def flatten_ring(new, Q, T, infos, UV, gid, P, r_in=2.6, r_out=3.6, detail=0.6):
     for sd in (1, -1):
         X = Q.copy(); X[:, 0] *= sd; u = X - infos[sd]["C0"]; r = np.hypot(u @ infos[sd]["e1"], u @ infos[sd]["e2"]); rv = np.where(Q[:, 0] * sd > 0, r, rv)
     tris = ear_tris(Q, T, infos, xmin=2.5, reach=4.6, lower=9.0); Nt, cov = _raster_normals(tris, Nq, UV, H, W); rr, _ = _raster_normals(tris, np.stack([rv] * 3, 1), UV, H, W, normalize=False)
-    O = new.astype(np.float32) / 255 * 2 - 1; O = np.stack([O[..., 0], O[..., 2], O[..., 1]], -1); hp = O - np.stack([gaussian_filter(O[..., c], 3 * sc) for c in range(3)], -1)
+    O = new.astype(np.float32) / 255 * 2 - 1; O = np.stack([O[..., 0], O[..., 2], O[..., 1]], -1); hp = O - F.gauss(O, 3 * sc)
     tgt = Nt + detail * hp; tgt /= np.maximum(np.linalg.norm(tgt, axis=-1, keepdims=True), 1e-9)
     w = np.clip((rr[..., 0] - r_in) / (r_out - r_in), 0, 1); w = w * w * (3 - 2 * w); e = np.clip(distance_transform_edt(cov) / (6 * sc), 0, 1); w = (w * e * e * (3 - 2 * e) * cov)[..., None].astype(np.float32)
     out = O * (1 - w) + tgt * w; out /= np.maximum(np.linalg.norm(out, axis=-1, keepdims=True), 1e-9)
@@ -283,7 +283,7 @@ def smooth_below_ear(msn, P, T, infos, UV, sigma=2.0, reach=9.0):
     for sd in (1, -1):
         X = P.copy(); X[:, 0] *= sd; u = X - infos[sd]["C0"]; sel = (np.linalg.norm(u, axis=1) < reach) & (X[:, 0] > 2.5) & (u[:, 2] < -1.0) & (u[:, 1] < 2.5); out.append(T[sel[T].all(1)])
     _, m = _raster_normals(np.concatenate(out), np.zeros((len(P), 3), np.float32), UV, H, W); m = binary_dilation(m, iterations=int(2 * sc))
-    O = msn.astype(np.float32) / 255 * 2 - 1; O = np.stack([O[..., 0], O[..., 2], O[..., 1]], -1); B = np.stack([gaussian_filter(O[..., c], sigma * sc) for c in range(3)], -1)
+    O = msn.astype(np.float32) / 255 * 2 - 1; O = np.stack([O[..., 0], O[..., 2], O[..., 1]], -1); B = F.gauss(O, sigma * sc)
     f = np.clip(distance_transform_edt(m) / (6 * sc), 0, 1); f = (f * f * (3 - 2 * f))[..., None].astype(np.float32); R_ = O * (1 - f) + B * f; R_ /= np.maximum(np.linalg.norm(R_, axis=-1, keepdims=True), 1e-9)
     enc = np.clip(np.rint((np.stack([R_[..., 0], R_[..., 2], R_[..., 1]], -1) * .5 + .5) * 255), 0, 255).astype(np.uint8); return np.where(f > 1e-3, enc, msn)
 
@@ -304,10 +304,10 @@ def ear_msn_clean(msn, P, T, UV, gid, infos, detail=0.6, rmax=3.8, dev_deg=14.0,
     Nt, zmask = _raster_normals(ear_tris(P, T, infos, xmin=2.5, reach=zone, lower=lower), Nh, UV, H, W); _, core = _raster_normals(ear_tris(P, T, infos, rmax, 3.6), Nh, UV, H, W)
     mask = core.copy()
     if dev_deg:
-        low = np.stack([gaussian_filter(O[..., c], 1.5 * sc) for c in range(3)], -1); ang = np.degrees(np.arccos(np.clip((low * Nt).sum(-1) / np.maximum(np.linalg.norm(low, axis=-1), 1e-9), -1, 1)))
+        low = F.gauss(O, 1.5 * sc); ang = np.degrees(np.arccos(np.clip((low * Nt).sum(-1) / np.maximum(np.linalg.norm(low, axis=-1), 1e-9), -1, 1)))
         flag = binary_opening(zmask & (ang > dev_deg), iterations=max(1, int(sc / 2))); mask |= binary_dilation(flag, iterations=int(2 * sc)) & zmask
         mask = binary_fill_holes(mask)
-    hp = O - np.stack([gaussian_filter(O[..., c], 3 * sc) for c in range(3)], -1); new = Nt + detail * hp; new /= np.maximum(np.linalg.norm(new, axis=-1, keepdims=True), 1e-9)
+    hp = O - F.gauss(O, 3 * sc); new = Nt + detail * hp; new /= np.maximum(np.linalg.norm(new, axis=-1, keepdims=True), 1e-9)
     f = np.clip(distance_transform_edt(mask) / (7 * sc), 0, 1); f = (f * f * (3 - 2 * f))[..., None].astype(np.float32)      # ramp INSIDE the cleaned area: no hard edge, area does not grow
     out = O * (1 - f) + np.where(mask[..., None], new, O) * f; out /= np.maximum(np.linalg.norm(out, axis=-1, keepdims=True), 1e-9)
     enc = np.clip(np.rint((np.stack([out[..., 0], out[..., 2], out[..., 1]], -1) * .5 + .5) * 255), 0, 255).astype(np.uint8)

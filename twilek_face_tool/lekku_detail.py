@@ -194,7 +194,7 @@ def build(size=4096, seed=7, strength=1.0, sex="female"):
     capf = cap_frame(P, D, np.random.default_rng(seed * 101 + 3))
     Hgt, used, strip_used = render_layout(P, size, sex, frames, capf); Hgt *= strength
     N = to_normals(Hgt, D); N[~used] = (0, 0, 1)
-    hp = Hgt - gaussian_filter(Hgt, 4 * sc); s99 = max(float(np.percentile(np.abs(hp[used]), 99)), 1e-9)
+    import twilek_face_tool as F; hp = Hgt - F.gauss(Hgt, 4 * sc); s99 = max(float(np.percentile(np.abs(hp[used]), 99)), 1e-9)
     alpha = np.where(used, np.clip(8.0 * (1.0 + 0.5 * np.clip(hp / s99, -1, 1)), 4, 14), 0)          # shine mask: mild variation (v2: x3 = bright flecks)
     rgba = np.dstack([np.clip(np.rint((N * 0.5 + 0.5) * 255), 0, 255), alpha]).astype(np.uint8)
     return rgba, N, strip_used, Hgt, used

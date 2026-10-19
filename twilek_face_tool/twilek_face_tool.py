@@ -136,6 +136,28 @@ def raster_tris(UV, tris, W, tol=0.0):
 
 def sstep(t): t = np.clip(t, 0, 1); return t * t * (3 - 2 * t)
 
+# --------------------------------------------------------------------------------------- parallel blur
+_POOL = []
+
+
+def gauss(a, sigma):
+    """= scipy gaussian_filter(a, sigma) (same result, bit for bit) on every core: the two 1-D passes are cut into bands of columns / rows, each band on its own thread (scipy releases
+    the GIL). a: 2-D, or 3-D blurred per channel (..., c); float arrays only (others go to gaussian_filter)."""
+    a = np.asarray(a)
+    if a.dtype.kind != "f" or a.ndim not in (2, 3) or sigma <= 0 or a.size < 1 << 18: return gaussian_filter(a, sigma) if a.ndim != 3 else np.stack([gaussian_filter(a[..., c], sigma) for c in range(a.shape[2])], -1)
+    from scipy.ndimage import gaussian_filter1d
+    if not _POOL:
+        from concurrent.futures import ThreadPoolExecutor
+        _POOL.append(ThreadPoolExecutor(max(1, min(32, os.cpu_count() or 1))))
+    pool = _POOL[0]; chans = [a] if a.ndim == 2 else [a[..., c] for c in range(a.shape[2])]
+    outs = [np.empty(ch.shape, a.dtype) for ch in chans]; H, W = chans[0].shape; k = max(1, (os.cpu_count() or 1) * 2 // len(chans))
+    def run(jobs): [f.result() for f in [pool.submit(*j) for j in jobs]]
+    def p0(ci, s): outs[ci][:, s] = gaussian_filter1d(chans[ci][:, s], sigma, axis=0)
+    def p1(ci, s): outs[ci][s] = gaussian_filter1d(outs[ci][s], sigma, axis=1)
+    cuts = lambda n: [slice(i * n // k, (i + 1) * n // k) for i in range(k) if (i + 1) * n // k > i * n // k]
+    run([(p0, ci, s) for ci in range(len(chans)) for s in cuts(W)]); run([(p1, ci, s) for ci in range(len(chans)) for s in cuts(H)])
+    return outs[0] if a.ndim == 2 else np.stack(outs, -1)
+
 # --------------------------------------------------------------------------------------- normal map bake
 GAIN = 0.8            # strength of the dome shading (the geometry's own profile is a pointed cone; shading is a round dome)
 
@@ -255,14 +277,14 @@ def clean_diffuse(P, T, UV, infos, dif_rgb, grain_amp=2.2, seed=7, inpaint=0.0, 
     mask = raster_tris(UV, np.concatenate(ear_tris), Wd, 0.02)
     valid = binary_dilation(raster_tris(UV, T, Wd), iterations=3)         # only blend with texels that belong to a UV island
     sc = Wd / 512.0; sig = 3.0 * sc
-    w = gaussian_filter(valid.astype(np.float32), sig)
-    sm = np.stack([gaussian_filter(dif[..., c] * valid, sig) for c in range(3)], -1) / np.maximum(w, 1e-6)[..., None]
+    w = gauss(valid.astype(np.float32), sig)
+    sm = gauss(dif[..., :3] * valid[..., None], sig) / np.maximum(w, 1e-6)[..., None]
     if inpaint:                                           # multi-scale normalised convolution over the known (non-ear) skin; wider kernels fill what narrow ones miss
         known = (valid & ~binary_dilation(mask, iterations=int(5 * sc))).astype(np.float32); fill = None
         for mult in (27, 9, 3, 1):                        # widest first; each finer scale takes over SMOOTHLY (alpha from how much known skin it sees): no brightness steps
             ks = inpaint * sc * mult; f = int(min(16, max(1, ks // 12)))
-            kd = known[::f, ::f]; dd = dif[::f, ::f]; kw = gaussian_filter(kd, ks / f)
-            cur = np.stack([gaussian_filter(dd[..., c] * kd, ks / f) for c in range(3)], -1) / np.maximum(kw, 1e-9)[..., None]
+            kd = known[::f, ::f]; dd = dif[::f, ::f]; kw = gauss(kd, ks / f)
+            cur = gauss(dd[..., :3] * kd[..., None], ks / f) / np.maximum(kw, 1e-9)[..., None]
             if f > 1: kw = np.repeat(np.repeat(kw, f, 0), f, 1)[:Hd, :Wd]; cur = np.repeat(np.repeat(cur, f, 0), f, 1)[:Hd, :Wd]
             al = np.clip((kw - 0.02) / 0.5, 0, 1)[..., None]; fill = cur if fill is None else fill * (1 - al) + cur * al
         sm = fill

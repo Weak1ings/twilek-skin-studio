@@ -15,6 +15,7 @@ from scipy.ndimage import gaussian_filter, map_coordinates
 from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import dijkstra
 from scipy.spatial import cKDTree
+import twilek_face_tool as F                                                                        # (the Studio puts twilek_face_tool on the path)
 
 
 def _weld(P, tol=3):
@@ -68,8 +69,8 @@ class Transition:
             h = np.asarray(Image.fromarray(h).resize((2048, 2048), Image.LANCZOS))
         self.head = h.astype(np.float32); Hh, Wh = self.head.shape[:2]
         sc = Wh / 1024.0
-        self.head_low = np.stack([gaussian_filter(self.head[..., k], 6.0 * sc) for k in range(3)], -1)      # colour without pores
-        self.head_mid = np.stack([gaussian_filter(self.head[..., k], 1.6 * sc) for k in range(3)], -1)      # what counts as 'fine detail' = head - mid
+        self.head_low = F.gauss(self.head, 6.0 * sc)      # colour without pores
+        self.head_mid = F.gauss(self.head, 1.6 * sc)      # what counts as 'fine detail' = head - mid
         # texel map of the shell UVs: for every covered texel the triangle and its barycentric weights
         S = size; flat, tri, bary = [], [], []; pxs, pys = np.asarray(shell_UV, float)[:, 0] * S, np.asarray(shell_UV, float)[:, 1] * S
         use = np.arange(len(T))                                                                # all triangles: the island mask (gutter fill) needs every texel, the colour work only the near ones
@@ -88,7 +89,7 @@ class Transition:
         if not flat:
             self.flat = np.zeros(0, np.int64); self.arc = np.zeros(0); self.huv = np.zeros((0, 2)); self.pos = np.zeros((0, 3)); self.hdist = np.zeros(0); self._smooth = {}; return
         flat = np.concatenate(flat); tri = np.concatenate(tri); b = np.concatenate(bary); b = b / np.maximum(b.sum(1, keepdims=True), 1e-9)
-        self._island = np.unique(flat)
+        self._island = np.flatnonzero(np.bincount(flat, minlength=S * S))                       # = np.unique(flat), without the sort
         arc = (arc_v[T[tri]] * b).sum(1)
         keep = arc < self.MAXREACH; flat, tri, b, arc = flat[keep], tri[keep], b[keep], arc[keep]
         pos = (X[T[tri]] * b[..., None]).sum(1)                                              # 3D position of every texel
@@ -101,7 +102,7 @@ class Transition:
                 a_, b_, c_ = 1 - (i + j) / K, i / K, j / K
                 pts.append(a_ * Q[Th[:, 0]] + b_ * Q[Th[:, 1]] + c_ * Q[Th[:, 2]]); ts.append(np.arange(len(Th)))
         pts, ts = np.vstack(pts), np.concatenate(ts)
-        _, si = cKDTree(pts).query(pos); tt = ts[si]
+        _, si = cKDTree(pts).query(pos, workers=-1); tt = ts[si]                                       # millions of texels at 4096: all cores
         A, B, C = Q[Th[tt, 0]], Q[Th[tt, 1]], Q[Th[tt, 2]]
         v0, v1, v2 = B - A, C - A, pos - A
         d00, d01, d11 = (v0 * v0).sum(1), (v0 * v1).sum(1), (v1 * v1).sum(1); d20, d21 = (v2 * v0).sum(1), (v2 * v1).sum(1)
@@ -186,9 +187,9 @@ class Transition:
             if strength > 0:
                 sg = max(2.0, 6.0 * S / 1024.0)                                                          # local lekku colour, blurred only over the covered texels (the texture around an island is gutter)
                 if getattr(self, "_covblur", (None,))[0] != (S, sg):
-                    m = np.zeros(S * S, np.float32); m[self.flat] = 1.0; m = m.reshape(S, S); self._covblur = ((S, sg), m, np.maximum(gaussian_filter(m, sg), 1e-3))
+                    m = np.zeros(S * S, np.float32); m[self.flat] = 1.0; m = m.reshape(S, S); self._covblur = ((S, sg), m, np.maximum(F.gauss(m, sg), 1e-3))
                 m, mb = self._covblur[1], self._covblur[2]
-                lb = np.stack([gaussian_filter(out[..., k] * m, sg) / mb for k in range(3)], -1).reshape(-1, 3)[self.flat]
+                lb = (F.gauss(out * m[..., None], sg) / mb[..., None]).reshape(-1, 3)[self.flat]
                 r = np.clip(self.smoothed_target(smooth) / np.maximum(lb, 1.0), clip[0], clip[1])
                 cur = cur * (1.0 + (w * strength)[:, None] * (r - 1.0))
             if detail > 0:

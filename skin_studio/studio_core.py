@@ -210,7 +210,7 @@ class SeamBlend:
             flat.append((iy * W + ix)[m])
         if not flat:
             self.flat = np.zeros(0, np.int64); self.nh = np.zeros((0, 3)); self.d = np.zeros(0); self.sn = np.zeros((0, 3)); self.shape = (H, W); return
-        flat, pos, nh = np.concatenate(flat), np.concatenate(pos), np.concatenate(nh); d0, _ = tree.query(pos); keep = d0 < reach
+        flat, pos, nh = np.concatenate(flat), np.concatenate(pos), np.concatenate(nh); d0, _ = tree.query(pos, workers=-1); keep = d0 < reach
         flat, pos, nh = flat[keep], pos[keep], nh[keep]; d, sn = field.query(pos, nh)
         self.flat, self.nh, self.d, self.sn, self.shape = flat, nh, d, sn, (H, W)
 
@@ -460,7 +460,7 @@ class Session:
         before = after = None; kept = okc.copy(); spread = 0.0; clipped = False
         for it in range(iters):
             lk, _, _ = self.colour(sex, size=size, gain_mult=cur.tolist(), saturation=sat, brightness=bri, transition=0.0, detail=0.0, grain=0.0)
-            L = np.stack([gaussian_filter(lk[..., k].astype(np.float32), 3.0) for k in range(3)], -1).reshape(-1, 3)[idx]
+            L = F.gauss(lk[..., :3].astype(np.float32), 3.0).reshape(-1, 3)[idx]
             Lc = np.stack([np.bincount(inv, L[:, k], n) / np.maximum(cnt, 1) for k in range(3)], 1)
             q = np.log(np.maximum(Hc, 1.0) / np.maximum(Lc, 1.0))                                  # > 0: the lekku is too dark there
             m = np.median(q[okc], 0); dev = np.abs(q - m).max(1); mad = float(np.median(dev[okc])); kept = okc & (dev <= max(3.0 * mad, 0.02))
@@ -492,20 +492,25 @@ class Session:
         tex = os.path.join(out_dir, "textures", "Twilek"); os.makedirs(tex, exist_ok=True); tc = self.cfg["texconv"]
         if not os.path.exists(tc): raise RuntimeError("texconv not found: " + tc)
         msn_name = "femalehead_msn" if sex == "female" else "malehead_msn"
-        for name, o in st["out"].items():
-            if o[0] == "arr": F.save_texture(o[1], name, tex, tc, o[2])
-            else:
-                dst = os.path.join(tex, name + ".dds")
-                if o[1].lower().endswith(".dds"): shutil.copyfile(o[1], dst); log("  copied %s" % name)
-                else: F.save_texture(read_rgb(o[1]), name, tex, tc, "BC7_UNORM")
-        if progress: progress(0.3)
-        if st.get("msn") is not None:
-            new, n = self.blend(sex); log("  seam blend: %d texels adjusted" % n)
-            F.save_texture(new, msn_name, tex, tc, "BC7_UNORM")
-        if progress: progress(0.7)
-        lk, g, auto = self.colour(sex, rgba=True); self.cfg[sex]["built_gain_mult"] = [float(x) for x in self.cfg[sex]["gain_mult"]]      # what the files in game were made with (the point matcher corrects from here)
-        log("  lekku gain: auto %s x manual -> %s" % (np.round(auto, 3).tolist(), np.round(g, 3).tolist()))
-        F.save_texture(lk, "FemaleLekku" if sex == "female" else "MaleLekku", tex, tc, "BC7_UNORM")          # the mod's name and layout (texture_names, lekku_uv), 4096
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(5) as pool:                                                       # texconv runs while the next texture is computed, several at once
+            jobs = []; save = lambda *a: jobs.append(pool.submit(F.save_texture, *a))
+            for name, o in st["out"].items():
+                if o[0] == "arr": save(o[1], name, tex, tc, o[2])
+                else:
+                    dst = os.path.join(tex, name + ".dds")
+                    if o[1].lower().endswith(".dds"): shutil.copyfile(o[1], dst); log("  copied %s" % name)
+                    else: save(read_rgb(o[1]), name, tex, tc, "BC7_UNORM")
+            if progress: progress(0.3)
+            if st.get("msn") is not None:
+                new, n = self.blend(sex); log("  seam blend: %d texels adjusted" % n)
+                save(new, msn_name, tex, tc, "BC7_UNORM")
+            if progress: progress(0.6)
+            lk, g, auto = self.colour(sex, rgba=True); self.cfg[sex]["built_gain_mult"] = [float(x) for x in self.cfg[sex]["gain_mult"]]      # what the files in game were made with (the point matcher corrects from here)
+            log("  lekku gain: auto %s x manual -> %s" % (np.round(auto, 3).tolist(), np.round(g, 3).tolist()))
+            save(lk, "FemaleLekku" if sex == "female" else "MaleLekku", tex, tc, "BC7_UNORM")          # the mod's name and layout (texture_names, lekku_uv), 4096
+            if progress: progress(0.8)
+            for j in jobs: j.result()                                                             # a texconv failure is raised here
         if progress: progress(1.0)
         return tex
 

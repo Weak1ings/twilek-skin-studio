@@ -21,7 +21,7 @@ import twilek_face_tool as F
 
 def _raster(tris, attr, UV, H, W, normalize=True):
     import twilek_skin_match as M
-    return M._raster_normals(tris, attr, UV, H, W, normalize)
+    return M._raster_normals(tris, attr, UV, H, W, normalize, mask_only=not np.any(attr))         # an all-zero attribute: only the coverage is used
 
 
 def uv_islands(T, n):
@@ -63,7 +63,7 @@ def ear_mask_ref(msn_rgb, P, ref, dev_deg=14.0, dev_low=12.0, band=9, min_move=0
     Nall, cov = _raster(Tv, Nv, UVv, H, W)
     O = msn_rgb.astype(np.float32) / 255 * 2 - 1
     O = np.stack([O[..., 0], O[..., 2], O[..., 1]], -1)
-    low = np.stack([gaussian_filter(O[..., c], 1.5 * sc) for c in range(3)], -1)
+    low = F.gauss(O, 1.5 * sc)
     ang = np.degrees(np.arccos(np.clip((low * Nall).sum(-1) / np.maximum(np.linalg.norm(low, axis=-1), 1e-9), -1, 1)))
     strad = binary_dilation(M_any, iterations=1) & ~M_all
     base_part = binary_dilation(binary_opening(strad & (ang > dev_low), iterations=max(1, int(sc / 2))), iterations=int(1.5 * sc)) & strad
@@ -97,7 +97,7 @@ def ear_mask(msn_rgb, P, Q, T, UV, gid, dev_deg=14.0, band=9, min_move=0.3, ref=
     Nall, cov = _raster(T, Nh, UV, H, W)
     O = msn_rgb.astype(np.float32) / 255 * 2 - 1
     O = np.stack([O[..., 0], O[..., 2], O[..., 1]], -1)
-    low = np.stack([gaussian_filter(O[..., c], 1.5 * sc) for c in range(3)], -1)
+    low = F.gauss(O, 1.5 * sc)
     ang = np.degrees(np.arccos(np.clip((low * Nall).sum(-1) / np.maximum(np.linalg.norm(low, axis=-1), 1e-9), -1, 1)))
     perimeter = binary_dilation(M0, iterations=int(band * sc))
     D = binary_opening(cov & perimeter & (ang > dev_deg), iterations=max(1, int(sc / 2)))
@@ -112,20 +112,20 @@ def ear_mask(msn_rgb, P, Q, T, UV, gid, dev_deg=14.0, band=9, min_move=0.3, ref=
     return M, M0, cov
 
 
-def soft_fill(img, known, base):
-    """normalised convolution of `img` (H,W,C float) over the `known` texels; widest scale first, finer scales take over smoothly"""
+def soft_fill(img, known, base, box=None):
+    """normalised convolution of `img` (H,W,C float) over the `known` texels; widest scale first, finer scales take over smoothly. box = (y0, y1, x0, x1): only that part of the result"""
     H, W = img.shape[:2]
+    y0, y1, x0, x1 = box or (0, H, 0, W)
     kn = known.astype(np.float32)
     fill = None
     for mult in (27, 9, 3, 1):
         ks = base * mult
         f = int(min(16, max(1, ks // 12)))
         kd, dd = kn[::f, ::f], img[::f, ::f]
-        kw = gaussian_filter(kd, ks / f)
-        cur = np.stack([gaussian_filter(dd[..., c] * kd, ks / f) for c in range(img.shape[2])], -1) / np.maximum(kw, 1e-9)[..., None]
-        if f > 1:
-            kw = np.repeat(np.repeat(kw, f, 0), f, 1)[:H, :W]
-            cur = np.repeat(np.repeat(cur, f, 0), f, 1)[:H, :W]
+        kw = F.gauss(kd, ks / f)
+        cur = F.gauss(dd * kd[..., None], ks / f) / np.maximum(kw, 1e-9)[..., None]
+        rows, cols = np.arange(y0, y1) // f, np.arange(x0, x1) // f                                # the box of the full-size (pixel-repeated) result
+        kw, cur = kw[rows][:, cols], cur[rows][:, cols]
         al = np.clip((kw - 0.02) / 0.5, 0, 1)[..., None]
         fill = cur if fill is None else fill * (1 - al) + cur * al
     return fill
@@ -141,17 +141,21 @@ def fill_ear(img_rgb, M, cov, vector=False, grain=0.0, seed=7, ramp=3.0, base=10
     else:
         A = img_rgb.astype(np.float32)
     known = binary_dilation(cov, iterations=int(3 * sc)) & ~binary_dilation(M, iterations=max(1, int(2 * sc)))
-    fill = soft_fill(A, known, base * sc)
+    ys, xs = np.nonzero(M)
+    if not len(ys): return img_rgb.copy()
+    y0, y1, x0, x1 = max(int(ys.min()) - 1, 0), min(int(ys.max()) + 2, H), max(int(xs.min()) - 1, 0), min(int(xs.max()) + 2, W)
+    bx = (slice(y0, y1), slice(x0, x1))                     # only the ear changes: everything below works on its box (+1 texel of background, so the distances inside are exact)
+    fill = soft_fill(A, known, base * sc, (y0, y1, x0, x1))
     if vector:
         fill /= np.maximum(np.linalg.norm(fill, axis=-1, keepdims=True), 1e-9)
     elif grain:
-        g = gaussian_filter(np.random.default_rng(seed).normal(0, 1, (H, W)).astype(np.float32), 1.0)
-        fill = fill + (g / g.std() * grain)[..., None] * np.array([1.0, 0.9, 0.85], np.float32)
-    f = np.clip(distance_transform_edt(M) / (ramp * sc), 0, 1)
+        g = F.gauss(np.random.default_rng(seed).normal(0, 1, (H, W)).astype(np.float32), 1.0)
+        fill = fill + (g[bx] / g.std() * grain)[..., None] * np.array([1.0, 0.9, 0.85], np.float32)
+    f = np.clip(distance_transform_edt(M[bx]) / (ramp * sc), 0, 1)
     f = (f * f * (3 - 2 * f))[..., None].astype(np.float32)
-    out = A * (1 - f) + fill * f
+    out = A[bx] * (1 - f) + fill * f; res = img_rgb.copy()
     if vector:
         out /= np.maximum(np.linalg.norm(out, axis=-1, keepdims=True), 1e-9)
         enc = np.clip(np.rint((np.stack([out[..., 0], out[..., 2], out[..., 1]], -1) * .5 + .5) * 255), 0, 255).astype(np.uint8)
-        return np.where(f > 1e-3, enc, img_rgb)
-    return np.where(f > 1e-3, np.clip(np.rint(out), 0, 255).astype(np.uint8), img_rgb)
+        res[bx] = np.where(f > 1e-3, enc, img_rgb[bx]); return res
+    res[bx] = np.where(f > 1e-3, np.clip(np.rint(out), 0, 255).astype(np.uint8), img_rgb[bx]); return res

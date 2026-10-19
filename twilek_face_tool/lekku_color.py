@@ -18,7 +18,7 @@ import argparse, os, sys
 import numpy as np
 from scipy.ndimage import gaussian_filter, binary_erosion, binary_dilation, zoom
 HERE = os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0, HERE)
-import lekku_uv as LU, lekku_detail as LD
+import lekku_uv as LU, lekku_detail as LD, twilek_face_tool as F
 
 HEAD_UV_PER_UNIT = {"female": 0.0342, "male": 0.0324}   # texture units per game unit on the head meshes (High Poly Head / vanilla, measured 2026-10-16)
 DETAIL_SIGMA_U = 0.4                                     # head detail = the head diffuse minus its blur over this many units
@@ -31,7 +31,7 @@ _HGT = {}
 
 
 def _rgb_blur(a, s):
-    return np.stack([gaussian_filter(a[..., c], s) for c in range(a.shape[2])], -1)
+    return F.gauss(a, s)                                                                         # per channel, all cores
 
 
 def donor(head_rgb, sex, D):
@@ -40,7 +40,7 @@ def donor(head_rgb, sex, D):
     lp = _rgb_blur(H, DETAIL_SIGMA_U * tpu); hp = H - lp
     c0, c1 = int(0.3 * n), int(0.7 * n); med = np.median(lp[c0:c1, c0:c1].reshape(-1, 3), 0)
     dist = np.linalg.norm(lp - med, axis=2); mask = dist < 0.10                                 # skin-coloured (not the background, not lips / eye area)
-    lum = hp @ np.array([0.3, 0.59, 0.11], np.float32); e = gaussian_filter(np.abs(lum), DETAIL_SIGMA_U * tpu * 0.5)
+    lum = hp @ np.array([0.3, 0.59, 0.11], np.float32); e = F.gauss(np.abs(lum), DETAIL_SIGMA_U * tpu * 0.5)
     mask &= e < 1.5 * np.median(e[mask])                                                         # no strong features (brows, lashes, nostrils, lip lines)
     yy, xx = np.mgrid[0:n, 0:n] / n                                                              # only the scalp / forehead band and the neck of the (human) head layout:
     mask &= (((yy > 0.03) & (yy < 0.22)) | ((yy > 0.80) & (yy < 0.95))) & (xx > 0.15) & (xx < 0.85)   # no ears, eyes, nose or mouth - their shapes showed on the lekku
@@ -117,7 +117,7 @@ def detail_layer(head_rgb, sex, size):
     P = LU.plan(sex); D = P["D"] * size / LU.SIZE
     hp, mask = donor(head_rgb, sex, D); frames, capf = detail_frames(P, D, sex, hp, mask)              # skin detail from the head
     det, used, _ = LD.render_layout(P, size, sex, frames, capf)
-    Hgt, _ = heights(sex, size); c = gaussian_filter(Hgt, 3.0) - Hgt; c99 = max(float(np.percentile(c[used], 99)), 1e-9)   # folds: darker / warmer where the height field dips
+    Hgt, _ = heights(sex, size); c = F.gauss(Hgt, 3.0) - Hgt; c99 = max(float(np.percentile(c[used], 99)), 1e-9)   # folds: darker / warmer where the height field dips
     k = np.clip(c / c99, 0, 1)[..., None] * CAVITY * np.array([0.85, 1.05, 1.2], np.float32)
     return det, k, used
 
