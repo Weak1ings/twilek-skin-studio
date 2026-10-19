@@ -23,6 +23,53 @@ def _nif():
     return F.load_pynifly()[0]
 
 
+NODE_TYPES = ('NiNode', 'BSFaceGenNiNode', 'BSFadeNode', 'BSOrderedNode', 'BSValueNode', 'NiBillboardNode', 'BSLeafAnimNode', 'BSMultiBoundNode')
+
+
+def _copy_nodes(src, dst, drop=()):
+    """every NiNode of `src` rebuilt in `dst` under its own parent (name, transform, flags), before any shape: a FaceGen head keeps its shapes under the NiNode
+    'BSFaceGenNiNodeSkinned' and its physics bones chained under their parent bones. Rebuilt flat under the root, the engine crashed loading the head
+    (QueuedHead, 2026-10-18). drop: names of nodes not to copy (the bones only the replaced shape used; still made if a kept node hangs under one). -> {name: dst node}"""
+    made = {}
+    def make(nd):
+        if nd is None or nd.id == src.root.id: return dst.root
+        if nd.name not in made:
+            up = make(nd.parent); new = dst.add_node(nd.name, nd.transform, parent=up); new.flags = nd.flags; made[nd.name] = new
+        return made[nd.name]
+    for nd in list(src.nodes.values()):
+        if nd.blockname in NODE_TYPES and nd.name not in drop: make(nd)                    # src.nodes also lists the shapes: those are rebuilt as shapes
+    from pyn.pynifly import NiStringExtraData
+    for nd in [src.rootNode] + [nd for nd in src.nodes.values() if nd.blockname in NODE_TYPES and (nd.id == src.root.id or nd.name in made)]:   # string extra data (the CK's SMP link on the root)
+        to = dst.rootNode if nd.id == src.root.id else made[nd.name]
+        for e in nd.extra_data():
+            if type(e).__name__ == "NiStringExtraData": NiStringExtraData.New(dst, name=e.name, string_value=e.string_data, parent=to)
+    return made
+
+
+def _parent_in(src, made, dst, sh):
+    nd = sh.parent
+    return dst.root if nd is None or nd.id == src.root.id else made[nd.name]
+
+
+def _same_parents(src, tmp, renamed={}, made=None, new_bones=()):
+    """the rebuilt `tmp` has the node tree of `src` (parents, transforms, flags, string extra data) and every shape under the same parent. made: the copied nodes
+    (_copy_nodes; default all); the only other nodes allowed are `new_bones` (bones of the new shape), and no node name twice"""
+    import numpy as np, collections
+    out = _nif()(tmp)
+    def tree(n): return {nm: ((nd.parent.name if nd.parent else None), nd.blockname, nd.flags, np.round(np.asarray(nd.transform.translation[:], float), 4).tolist(),
+                              round(nd.transform.scale, 4), np.round(np.array([list(r) for r in nd.transform.rotation], float), 4).tolist()) for nm, nd in n.nodes.items() if nd.blockname in NODE_TYPES}
+    kept = lambda nm: made is None or nm in made
+    def sd(n, all_): return sorted((nd.name, e.name, e.string_data) for nd in [n.rootNode] + list(n.nodes.values()) if nd.id == n.root.id or all_ or kept(nd.name) for e in nd.extra_data() if type(e).__name__ == "NiStringExtraData")
+    a, b = tree(src), tree(out); bad = sorted(k for k in a if kept(k) and a[k] != b.get(k)) + (["string extra data"] if sd(src, False) != sd(out, True) else [])
+    shp = {s.name: (s.parent.name if s.parent else None) for s in out.shapes}
+    bad += ["shape " + renamed.get(sh.name, sh.name) for sh in src.shapes if shp.get(renamed.get(sh.name, sh.name)) != (sh.parent.name if sh.parent else None)]
+    cnt = lambda p: collections.Counter(nm for t, nm in block_names(p) if t in NODE_TYPES)
+    cs, co = cnt(src.filepath), cnt(tmp)
+    want = collections.Counter({nm: c for nm, c in cs.items() if nm == src.rootName or kept(nm)}); want.update({nm: 1 for nm in new_bones if nm not in want})
+    if co != want: bad.append("node blocks: missing %s, extra %s" % (sorted((want - co).elements())[:6], sorted((co - want).elements())[:6]))
+    if bad: os.remove(tmp); raise SystemExit("facegen_refresh: %s came out with a different node tree: %s" % (os.path.basename(tmp), bad[:8]))
+
+
 def npc_lekku_parts(plugin):
     """{NPC FormID (low 24 bits, own records): (head part EditorID, MODL)} for NPCs whose head parts include a lekku hair part (MODL under Twilek\\)"""
     d = open(plugin, "rb").read(); items = E.parse(d, 0, len(d)); own = len([1 for k, v in E.subs(items[0][2]) if k == b"MAST"])
@@ -101,12 +148,15 @@ def refresh(nif, edid, mesh, log=print):
     if old.name == edid and len(old.verts) == len(lk.verts) and np.allclose(np.array(old.verts), np.array(lk.verts), atol=1e-4) and np.allclose(np.array(old.uvs), np.array(lk.uvs), atol=1e-6): return False
     bare = {s.name for s in src.shapes if s.properties.shaderPropertyID == NODEID_NONE}          # colliders: pyNifly gives every new shape a shader; stripped again after saving (nif_strip)
     tmp = nif + ".refresh.nif"; dst = NifFile(); dst.initialize("SKYRIMSE", tmp, root_type=src.root.blockname, root_name=src.rootName); dst.root.flags = src.root.flags
+    drop = set(old.bone_names) - {b for s in src.shapes if s is not old for b in s.bone_names}   # bones only the old lekku used (a RaceMenu export: FSMP's renamed physics bones); the new lekku brings its own
+    made = _copy_nodes(src, dst, drop)
     for sh in src.shapes:
         rep = sh is old or sh.name == old.name; gs, gn = (lk, h) if rep else (sh, src)
         verts = [tuple(map(float, v)) for v in gs.verts]; tris = [tuple(int(i) for i in t) for t in gs.tris]; uvs = [tuple(map(float, u)) for u in gs.uvs]
         nrm = [tuple(map(float, n)) for n in (gs.normals or [])] or None
+        if not int(gs.properties.vertexDesc) & 0x8: nrm = None                                   # no normals in the source (colliders): none added
         pr = type(sh.properties).from_buffer_copy(sh.properties); pr.shaderPropertyID = pr.alphaPropertyID = pr.skinInstanceID = pr.collisionID = NODEID_NONE; pr.controllerID = NODEID_NONE; pr.extraDataCount = 0
-        new = dst.createShapeFromData(edid if rep else sh.name, verts, tris, uvs, nrm, props=pr, parent=dst.root); new.flags = sh.flags; new.properties.vertexDesc = sh.properties.vertexDesc
+        new = dst.createShapeFromData(edid if rep else sh.name, verts, tris, uvs, nrm, props=pr, parent=_parent_in(src, made, dst, sh)); new.flags = sh.flags; new.properties.vertexDesc = sh.properties.vertexDesc
         if gs.colors: new.set_colors(gs.colors)
         tex = {} if sh.name in bare else dict(sh.shader.textures)
         if rep:                                                                               # the head part mesh's own textures (the FaceGen copy may carry Classic ones)
@@ -118,6 +168,8 @@ def refresh(nif, edid, mesh, log=print):
             newp = new.shader.properties; keep = {k: getattr(newp, k) for k in ('nameID', 'controllerID', 'textureSetID', 'extraDataCount', 'bufSize', 'bufType')}
             ctypes.memmove(ctypes.addressof(newp), ctypes.addressof(shp), ctypes.sizeof(shp))
             for k, v in keep.items(): setattr(newp, k, v)
+            if rep and sh.shader.properties.Shader_Type == 5:                                  # the FaceGen's skin-tint part carries the NPC's skin tone (written by the CK / RaceMenu); the mesh has white
+                newp.Shader_Type = 5; newp.skinTintColor[:] = list(sh.shader.properties.skinTintColor)     # (2026-10-19: lost -> untinted tan lekku on Sofia)
             newp.rootMaterialNameID = NODEID_NONE; new.shader.name = (gs if rep else sh).shader.name or ''; new.save_shader_attributes()
         if sh.has_alpha_property and not rep:
             new.has_alpha_property = True; a = new.alpha_property; a.properties.flags = sh.alpha_property.properties.flags; a.properties.threshold = sh.alpha_property.properties.threshold; new.save_alpha_property()
@@ -130,7 +182,8 @@ def refresh(nif, edid, mesh, log=print):
         st = F.block_types(mesh) if rep else types
         if st[(gs.properties.skinInstanceID)] == "NiSkinInstance": new.demote_skin_instance()
     dst.save()
-    if bare: from nif_strip import strip_shaders; strip_shaders(tmp, names=bare)
+    if bare: from nif_strip import strip_shaders; strip_shaders(tmp, names=bare); NifFile(tmp).save()      # re-saved: nifly deletes the unhooked shader blocks
+    _same_parents(src, tmp, {old.name: edid}, made, [b for b, vw in lk.bone_weights.items() if vw])
     chk = {s.name: (len(s.verts), len(s.tris), s.properties.shaderPropertyID != NODEID_NONE) for s in NifFile(tmp).shapes}
     for sh in src.shapes:
         nm = edid if sh.name == old.name else sh.name; g = lk if sh.name == old.name else sh
@@ -149,12 +202,14 @@ def replace_geometry(nif, shape_name, geo, log=print):
     src = NifFile(nif); types = F.block_types(nif)
     bare = {s.name for s in src.shapes if s.properties.shaderPropertyID == NODEID_NONE}          # colliders: pyNifly gives every new shape a shader; stripped again after saving (nif_strip)
     tmp = nif + ".rebuild.nif"; dst = NifFile(); dst.initialize("SKYRIMSE", tmp, root_type=src.root.blockname, root_name=src.rootName); dst.root.flags = src.root.flags
+    made = _copy_nodes(src, dst)
     for sh in src.shapes:
         rep = sh.name == shape_name
         verts = geo["verts"] if rep else sh.verts; tris = geo["tris"] if rep else sh.tris; uvs = geo["uvs"] if rep else sh.uvs; nrm = geo["normals"] if rep else sh.normals; nrm = [] if nrm is None else list(nrm)
+        if not rep and not int(sh.properties.vertexDesc) & 0x8: nrm = []                       # no normals in the source (colliders): none added
         pr = type(sh.properties).from_buffer_copy(sh.properties); pr.shaderPropertyID = pr.alphaPropertyID = pr.skinInstanceID = pr.collisionID = NODEID_NONE; pr.controllerID = NODEID_NONE; pr.extraDataCount = 0
         new = dst.createShapeFromData(sh.name, [tuple(map(float, v)) for v in verts], [tuple(int(i) for i in t) for t in tris], [tuple(map(float, u)) for u in uvs],
-                                      [tuple(map(float, n)) for n in nrm] or None, props=pr, parent=dst.root); new.flags = sh.flags; new.properties.vertexDesc = sh.properties.vertexDesc
+                                      [tuple(map(float, n)) for n in nrm] or None, props=pr, parent=_parent_in(src, made, dst, sh)); new.flags = sh.flags; new.properties.vertexDesc = sh.properties.vertexDesc
         col = geo.get("colors") if rep else sh.colors
         if col is not None and len(col): new.set_colors([tuple(map(float, c)) for c in col])
         if sh.name not in bare:
@@ -176,12 +231,78 @@ def replace_geometry(nif, shape_name, geo, log=print):
         if sh.partitions: new.set_partitions(sh.partitions, (geo.get("partition_tris") if rep else sh.partition_tris))
         if types[sh.properties.skinInstanceID] == "NiSkinInstance": new.demote_skin_instance()
     dst.save()
-    if bare: from nif_strip import strip_shaders; strip_shaders(tmp, names=bare)
+    if bare: from nif_strip import strip_shaders; strip_shaders(tmp, names=bare); NifFile(tmp).save()      # re-saved: nifly deletes the unhooked shader blocks
+    _same_parents(src, tmp)
     chk = {s.name: (len(s.verts), len(s.tris)) for s in NifFile(tmp).shapes}
     for sh in src.shapes:
         want = (len(geo["verts"]), len(geo["tris"])) if sh.name == shape_name else (len(sh.verts), len(sh.tris))
         if chk.get(sh.name) != want: os.remove(tmp); raise SystemExit("replace_geometry: %s came out %s, expected %s" % (sh.name, chk.get(sh.name), want))
     os.replace(tmp, nif); return True
+
+
+def block_names(path):
+    """[(block type, name)] of every node and shape block, read from the file itself (pyNifly finds nodes by name, so it cannot show two blocks of one name)"""
+    d = open(path, "rb").read(); p = d.index(b"\n") + 1 + 5                                    # header line, version, endian
+    uver, nblocks, uver2 = struct.unpack_from("<III", d, p); p += 12
+    for _ in range(3): p += 1 + d[p]
+    ntypes, = struct.unpack_from("<H", d, p); p += 2; types = []
+    for _ in range(ntypes): n, = struct.unpack_from("<I", d, p); p += 4; types.append(d[p:p + n].decode()); p += n
+    tidx = struct.unpack_from("<%dH" % nblocks, d, p); p += 2 * nblocks
+    sizes = struct.unpack_from("<%dI" % nblocks, d, p); p += 4 * nblocks
+    nstr, _ = struct.unpack_from("<II", d, p); p += 8; strings = []
+    for _ in range(nstr): n, = struct.unpack_from("<I", d, p); p += 4; strings.append(d[p:p + n].decode("latin1")); p += n
+    ngroups, = struct.unpack_from("<I", d, p); p += 4 + 4 * ngroups; out = []
+    for i in range(nblocks):
+        t = types[tidx[i]]
+        if t in NODE_TYPES or t in ("BSTriShape", "BSDynamicTriShape", "BSSubIndexTriShape"):
+            ni, = struct.unpack_from("<i", d, p); out.append((t, strings[ni] if 0 <= ni < len(strings) else ""))
+        p += sizes[i]
+    return out
+
+
+def facegen_problems(root):
+    """FaceGen heads under `root` (any FaceGeom folder) that would not load: the shapes must hang under the NiNode 'BSFaceGenNiNodeSkinned' (as the Creation Kit
+    and RaceMenu write them). Without it the engine crashed loading the head (2026-10-18). No NiNode may carry a shape's name. -> list of problems"""
+    bad = []
+    for dp, dn, fs in os.walk(root):
+        if os.path.basename(os.path.dirname(dp)).lower() != "facegeom": continue
+        for f in fs:
+            if not f.lower().endswith(".nif"): continue
+            p = os.path.join(dp, f); n = _nif()(p)
+            wrong = [s.name for s in n.shapes if not s.parent or s.parent.name != "BSFaceGenNiNodeSkinned"]
+            if wrong: bad.append("%s: %s not under BSFaceGenNiNodeSkinned" % (os.path.relpath(p, root), wrong))
+            for sh in [s for s in n.shapes if is_lekku(s)]:                                    # the lekku: skin tint with the NPC's tone (white = lost, 2026-10-19)
+                pr = sh.shader.properties
+                if pr.Shader_Type != 5 or all(abs(x - 1.0) < 1e-4 for x in pr.skinTintColor): bad.append("%s: lekku %s untinted (shader type %d, tint %s)" % (os.path.relpath(p, root), sh.name, pr.Shader_Type, [round(x, 3) for x in pr.skinTintColor]))
+            shapes = {sh.name for sh in n.shapes}; twins = [nm for t, nm in block_names(p) if t in NODE_TYPES and nm in shapes]
+            if twins: bad.append("%s: NiNode(s) named like a shape: %s" % (os.path.relpath(p, root), twins))
+    return bad
+
+
+def lekku_vs_release(root, main_zip):
+    """FaceGen heads under `root` whose lekku shape is not the mesh of its head part in the main release zip `main_zip` (same vertices and UVs): a head made from
+    an older build carries the old lekku layout, which shows as black stripes with the new textures (2026-10-19). -> list of problems"""
+    import tempfile, zipfile
+    z = zipfile.ZipFile(main_zip); names = {n.lower(): n for n in z.namelist()}; tmp = tempfile.mkdtemp(); models = {}
+    for n in z.namelist():
+        if n.lower().endswith(("/weak1ing's twi'lek race.esp", "/weak1ing's twi'lek lekku physics.esp")): models.update(hdpt_models(z.extract(n, tmp)))
+    meshes = {}; bad = []
+    def mesh(rel):
+        if rel not in meshes:
+            hit = [n for low, n in names.items() if low.endswith("/meshes/" + rel.lower().replace("\\", "/"))]
+            meshes[rel] = [s for s in _nif()(z.extract(hit[0], tmp)).shapes if s.name == "Lekku"][0] if hit else None
+        return meshes[rel]
+    for dp, dn, fs in os.walk(root):
+        if os.path.basename(os.path.dirname(dp)).lower() != "facegeom": continue
+        for f in fs:
+            if not f.lower().endswith(".nif"): continue
+            p = os.path.join(dp, f)
+            for sh in [s for s in _nif()(p).shapes if is_lekku(s)]:
+                m = models.get(sh.name); lk = mesh(m) if m else None
+                if lk is None: bad.append("%s: %s has no mesh in %s" % (os.path.relpath(p, root), sh.name, os.path.basename(main_zip))); continue
+                if len(sh.verts) != len(lk.verts) or not np.allclose(np.array(sh.uvs), np.array(lk.uvs), atol=1e-5):
+                    bad.append("%s: %s (%d verts) is not the release's %s (%d verts)" % (os.path.relpath(p, root), sh.name, len(sh.verts), m, len(lk.verts)))
+    return bad
 
 
 def refresh_tree(plugin, files_root, facegeom_dirs, log=print):
