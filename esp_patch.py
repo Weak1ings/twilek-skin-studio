@@ -43,3 +43,27 @@ def delete_record(items,rtype,formid):
         if it[0]=='G': n+=delete_record(it[2],rtype,formid)
         elif bytes(it[1][:4])==rtype and fid(it[1])==formid: items.remove(it); n+=1
     return n
+GROUP_ORDER = ('GMST KYWD LCRT AACT TXST GLOB CLAS FACT HDPT HAIR EYES RACE SOUN ASPC MGEF SCPT LTEX ENCH SPEL SCRL ACTI TACT ARMO BOOK CONT DOOR INGR LIGH MISC APPA STAT SCOL MSTT PWAT '
+               'GRAS TREE CLDC FLOR FURN WEAP AMMO NPC_ LVLN KEYM ALCH IDLM COBJ PROJ HAZD SLGM LVLI WTHR CLMT SPGD RFCT REGN NAVI CELL WRLD DIAL QUST IDLE PACK CSTY LSCR LVSP ANIO '
+               'WATR EFSH EXPL DEBR IMGS IMAD FLST PERK BPTD ADDN AVIF CAMS CPTH VTYP MATT IPCT IPDS ARMA ECZN LCTN MESG RGDL DOBJ LGTM MUSC FSTP FSTS SMBN SMQN SMEN DLBR MUST DLVW '
+               'WOOP SHOU EQUP RELA SCEN ASTP OTFT ARTO MATO MOVT SNDR DUAL SNCT SOPM COLL CLFM REVB').split()
+def sort_groups(items):
+    """top-level groups in Skyrim's standard order (in place); True if anything moved. The game resolves some references while loading a record (a spell's
+    magic effects): a group appended after the records that use it left them empty (2026-10-22: an MGEF group after SPEL = abilities without effects)"""
+    rank = {g: i for i, g in enumerate(GROUP_ORDER)}
+    head = [it for it in items if it[0] != 'G']; groups = [it for it in items if it[0] == 'G']
+    srt = sorted(groups, key=lambda it: rank.get(bytes(it[1][8:12]).decode('latin1'), len(rank)))
+    if srt == groups: return False
+    items[:] = head + srt; return True
+AUTHOR = 'Weak1ings'
+def set_author(path, name=AUTHOR):
+    """the plugin's author (TES4 CNAM) = name, in place; True if it changed. Every shipped plugin carries the mod author's name (user, 2026-10-22: 'Weak1ings';
+    the Creation Kit writes the CK user name, the generators used to write other names)"""
+    b = open(path, 'rb').read(); items = parse(b, 0, len(b)); t = items[0]
+    if bytes(t[1][:4]) != b'TES4': raise ValueError('not a plugin: ' + path)
+    s = subs(t[2]); want = name.encode('latin1') + b'\0'
+    cur = next((x for st, x in s if st == b'CNAM'), None)
+    if cur == want: return False
+    if cur is None: s.insert(1, [b'CNAM', want])
+    else: s = [[st, want if st == b'CNAM' else x] for st, x in s]
+    t[2] = unsubs(s); open(path, 'wb').write(ser(items)); return True
