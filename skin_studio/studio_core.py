@@ -39,7 +39,7 @@ PLUGIN = "Weak1ing's Twi'lek Race.esp"
 
 
 def find_mod():
-    """the Twi'lek Race 2.0 install the Studio belongs to (it is installed with the mod: <mod>/tools/Twilek Skin Studio), or TWILEK_MOD. Its meshes and textures are
+    """the Twi'lek Race 2.0 install (TWILEK_MOD, or the Studio placed inside it: <mod>/tools/Twilek Skin Studio; normally the Auto button finds it in the mod manager / game). Its meshes and textures are
     the Studio's references: the lekku shells, the lekku color and normal maps, the head the installed lekku were matched to."""
     for c in (os.environ.get("TWILEK_MOD"), os.path.normpath(os.path.join(APP, "..", ".."))):
         if c and os.path.exists(os.path.join(c, PLUGIN)): return c
@@ -68,6 +68,8 @@ def default_cfg():
     return {
         "texconv": _first(BUNDLED_TEXCONV, DEFAULT_TEXCONV, shutil.which("texconv") or "texconv.exe"),
         "pynifly": None,
+        "setup": None,                                                                       # the load order Auto reads: {"kind", "path", "profile"} (modlist.open_setup); None = where the Studio is installed
+        "extra_setups": [],                                                                  # folders added by hand to the load order list
         "out_dir": os.path.join(ROOT, "skin_out", "studio"),
         "assets": dict({
             # the Twi'lek head BEFORE the ear reshape (the Studio reshapes the ears itself and bakes their normals; the mod ships the reshaped head)
@@ -77,7 +79,7 @@ def default_cfg():
             "male_head_nif": _first(os.path.join(WORK, "ref", "malehead.nif"), os.path.join(ROOT, "Reference Assets", "Vanilla Male", "malehead.nif")),
             "male_head_hd_nif": os.path.join(ROOT, "Reference Assets", "HD High Poly Head", "01 Loose", "meshes", "KL", "High Poly Head", "malehead.nif"),
         }, **mod_assets(MOD)),
-        "female": {"enabled": True, "head_dir": "", "files": {}, "sources": {}, "shell": "LynMeLekku", "ear_manual": False, "ear_mask_path": "", "ear_manual_mode": "replace", "hd": False, "ear_detect": True, "ear_inpaint": 10.0, "clean_s_sk": True,
+        "female": {"enabled": True, "head_dir": "", "files": {}, "sources": {}, "shell": "BackLong", "ear_manual": False, "ear_mask_path": "", "ear_manual_mode": "replace", "hd": False, "ear_detect": True, "ear_inpaint": 10.0, "clean_s_sk": True,
                   "transition": 0.0, "transition_reach": 10.0, "transition_smooth": 6.0, "transition_detail": 0.0, "lekku_grain": 0.0, "blend": True, "blend_radius": 3.0, "blend_strength": 0.9, "gain_mult": [1.0, 1.0, 1.0], "saturation": 1.0, "brightness": 1.0},
         "male": {"enabled": True, "head_dir": "", "files": {}, "sources": {}, "hd": False, "shell": "MaleBackRegular",
                  "transition": 0.0, "transition_reach": 10.0, "transition_smooth": 6.0, "transition_detail": 0.0, "lekku_grain": 0.0, "blend": True, "blend_radius": 3.0, "blend_strength": 0.9, "gain_mult": [1.0, 1.0, 1.0], "saturation": 1.0, "brightness": 1.0},
@@ -95,6 +97,23 @@ OBSOLETE_ASSETS = ("lekku_texture", "lekku_normal")                             
 OBSOLETE_DATA = ("female_shells", "male_shells", "LynMeLekku.nif", "lekku_colour_base.dds", "LynMeLekku.dds", "LynMeLekku_n.DDS")   # copies the Studio used to carry
 
 
+FALLBACK = _first(os.path.join(ROOT, "data", "fallback"), os.path.join(HERE, "..", "data", "studio_fallback"))
+FALLBACK_FILES = {"female": ("FemaleLekku.png", "femalehead_mean.png"), "male": ("MaleLekku.png", "malehead_mean.png")}
+
+
+def use_fallback(a):
+    """an install without skin textures (installer option 'None (Skin Studio textures)') has no lekku color and no head it was matched to: use the Studio's own
+    pair (tools/studio_fallback.py: the lekku color at 1024 px - only its smoothed tone is used - and the matched head's mean face color). Changes `a` in place
+    (always both files of a sex, they belong together). -> the sexes switched to the fallback"""
+    out = []
+    for sex, (lk, hd) in FALLBACK_FILES.items():
+        k1, k2 = sex + "_lekku", sex + "_head_ref"
+        if os.path.exists(a.get(k1) or "") and os.path.exists(a.get(k2) or ""): continue
+        f1, f2 = os.path.join(FALLBACK, lk), os.path.join(FALLBACK, hd)
+        if os.path.exists(f1) and os.path.exists(f2): a[k1], a[k2] = f1, f2; out.append(sex)
+    return out
+
+
 def load_cfg(path=None):
     """defaults + the saved settings. Saved reference paths that no longer exist or point at the copies the Studio used to carry fall back to the install's files."""
     c = default_cfg(); d = c["assets"]
@@ -105,6 +124,7 @@ def load_cfg(path=None):
             if k in OBSOLETE_ASSETS or not isinstance(v, str) or (not os.path.exists(v) and os.path.exists(d.get(k, ""))) or old_copy: a.pop(k)
         saved.get("female", {}).pop("aayla", None)
         merge_cfg(c, saved)
+    use_fallback(c["assets"])
     return c
 
 
@@ -141,26 +161,34 @@ def down(rgb, size):
 
 # ---------------------------------------------------------------------------------------------- auto-detect from a deployed modlist
 def auto_detect(cfg, cache_dir, log=print, start=None):
-    """Fill the settings from the Mod Organizer 2 instance this program is installed in: the head maps that WIN in the load order (per map), texconv, the Twi'lek mod's lekku meshes, High Poly Head if the HD head
-    is installed, the vanilla head meshes (read from the game's BSA once) and a sensible output mod folder. Returns a list of report lines; the cfg is changed in place."""
+    """Fill the settings from the setup this program is installed in (Mod Organizer 2, Vortex, or the game folder without a mod manager; modlist.find_setup): the head maps
+    that WIN in the game (per map), texconv, the Twi'lek mod's lekku meshes, High Poly Head if the HD head is installed, the vanilla head meshes (read from the game's BSA once)
+    and the output folder. Returns a list of report lines; the cfg is changed in place."""
     import modlist as M
-    rep = []; base = M.find_instance(start or HERE)
-    if not base: return ["No Mod Organizer 2 instance found above " + (start or HERE) + " - choose the folders by hand (Settings, and the folder boxes)."]
-    ml = M.ModList(base); rep.append("modlist: %s  (profile '%s', %d enabled mods)" % (base, ml.profile, len(ml.mods)))
+    rep = []; chosen = cfg.get("setup")
+    if chosen and os.path.exists(chosen.get("path") or ""): ml = M.open_setup(chosen["kind"], chosen["path"], chosen.get("profile") or None)     # picked in the Load order bar
+    else: chosen = None; ml = M.find_setup(start or APP)
+    if not ml: return ["No Mod Organizer 2 instance, Vortex staging folder or game Data folder found above " + (start or APP) + " - choose one in the Load order bar (Add…), or choose the folders by hand."]
+    rep.append("%s: %s" % (ml.kind, ml.where))
     for sex in ("female", "male"):
         found = ml.head_files(sex); c = cfg[sex]
         if not found.get("diffuse") or not found.get("msn"):
-            rep.append("%s head: no skin set in the modlist provides %shead.dds + _msn.dds" % (sex, sex)); c["enabled"] = False; continue
+            rep.append("%s head: no skin set in the game provides %shead.dds + _msn.dds" % (sex, sex)); c["enabled"] = False; continue
         c["files"] = {k: v[1] for k, v in found.items()}; c["sources"] = {k: v[0] for k, v in found.items()}; c["head_dir"] = os.path.dirname(found["diffuse"][1]); c["enabled"] = True
         names = sorted(set(c["sources"].values())); rep.append("%s head maps: %s" % (sex, ", ".join(names)) + ("" if len(found) == 4 else "   (missing: %s)" % ", ".join(k for k in ("diffuse", "msn", "s", "sk") if k not in found)))
     tc = BUNDLED_TEXCONV if os.path.exists(BUNDLED_TEXCONV) else ml.find_texconv_any()
     if tc: cfg["texconv"] = tc; rep.append("texconv: " + tc)
     else: rep.append("texconv.exe not found: set it in Settings (DirectXTex, https://github.com/microsoft/DirectXTex/releases)")
     a = cfg["assets"]
-    mod = MOD or next((os.path.join(ml.mods_dir, m) for m in ml.mods if os.path.exists(os.path.join(ml.mods_dir, m, PLUGIN))), None)
+    mod = ml.twilek_mod(PLUGIN) if isinstance(ml, M.VortexSetup) or chosen else (MOD or ml.twilek_mod(PLUGIN))     # Vortex: the staging copy (a deployed Studio output may replace the textures in Data)
     if mod:                                                                                   # the lekku meshes / textures of the Twi'lek mod ITSELF (not of the Studio's output mod, which overrides them in game)
         a.update(mod_assets(mod)); rep.append("Twi'lek Race 2.0: %s (lekku meshes, lekku color + normal maps, the installed heads)" % mod)
-    else: rep.append("Twi'lek Race 2.0 was not found in the modlist (the plugin %s): the Studio is installed with it" % PLUGIN)
+        if isinstance(ml, M.PlainSetup):                                                      # the output overwrites these in the game folder: work from copies kept before the first build
+            keys = ("female_lekku", "male_lekku", "female_lekku_n", "male_lekku_n", "female_head_ref", "male_head_ref")
+            a.update(M.keep_originals({k: a[k] for k in keys}, os.path.join(WORK, "originals"), log=log)); rep.append("reference textures: the originals kept in " + os.path.join(WORK, "originals"))
+    else: rep.append("Twi'lek Race 2.0 was not found (the plugin %s): the Studio needs it installed (and enabled) in the same mod manager / game" % PLUGIN)
+    fb = use_fallback(a)
+    if fb: rep.append("Twi'lek Race 2.0 has no %s skin textures installed (installer option 'None'): the lekku color starts from the Studio's built-in reference" % " and ".join(fb))
     if ml.find("meshes/Twilek/Twi'lekFHeadHD.nif"):
         h = ml.find("meshes/KL/High Poly Head/femalehead.nif")
         if h: a["female_head_hd_nif"] = h[1]; cfg["female"]["hd"] = True; rep.append("HD head: Twi'lek HD head + High Poly Head found ('%s') -> HD variant on" % h[0])
@@ -173,9 +201,9 @@ def auto_detect(cfg, cache_dir, log=print, start=None):
     try:
         if dd:
             ref = M.extract_vanilla_heads(dd, cache_dir, log=log); a["vanilla_female_head_nif"] = ref["female"]; a["male_head_nif"] = ref["male"]; rep.append("vanilla head meshes: " + cache_dir)
-        else: rep.append("game Data folder not found (gamePath in ModOrganizer.ini)")
+        else: rep.append("game Data folder not found" + (" (gamePath in ModOrganizer.ini)" if isinstance(ml, M.ModList) else ""))
     except Exception as e: rep.append("vanilla head meshes: %s" % e)
-    cfg["out_dir"] = os.path.join(ml.mods_dir, "Twilek Skin Studio Output"); rep.append("output: %s  (enable it BELOW 'Twilek Race 2.0' in MO2 so it wins)" % cfg["out_dir"])
+    if ml.output_dir() and (mod or not isinstance(ml, M.PlainSetup)): cfg["out_dir"] = ml.output_dir(); rep.append("output: %s  (%s)" % (cfg["out_dir"], ml.output_note))   # never into a game folder without the mod
     return rep
 
 
@@ -312,7 +340,7 @@ class Session:
             if why: self.log("vanilla head meshes: " + why)
         need = {"female": ["female_head_nif", "female_shell_nif", "female_lekku", "female_head_ref"], "male": ["male_head_nif", "male_shell_dir", "male_lekku", "male_head_ref"]}[sex]
         miss = [a[k] for k in need if not os.path.exists(a.get(k) or "")]
-        if miss and not MOD: miss.append("(the Studio is installed with Twi'lek Race 2.0, in <mod>/tools/Twilek Skin Studio: its lekku meshes and textures are read from there)")
+        if miss and not MOD: miss.append("(the Studio reads the lekku meshes and textures of the installed Twi'lek Race 2.0: press Auto, or set them in Settings)")
         if sex == "female" and self.cfg["female"]["hd"] and not os.path.exists(a["female_head_hd_nif"]): miss.append(a["female_head_hd_nif"])
         if sex == "female" and self.cfg["female"]["ear_detect"] and not os.path.exists(a["vanilla_female_head_nif"]): miss.append(a["vanilla_female_head_nif"] + "   (vanilla female head: the Auto button reads it from your Skyrim BSA; or set the file in Settings; or switch the ear detection off)")
         if sex == "male" and self.cfg["male"].get("hd") and not os.path.exists(a["male_head_hd_nif"]): miss.append(a["male_head_hd_nif"] + "   (High Poly Head's male head, or switch the HD option off)")
@@ -349,7 +377,7 @@ class Session:
         """(X head-local verts, N normals, T tris, UV) of the lekku shell used for the seam and for the viewer."""
         a, c = self.cfg["assets"], self.cfg[sex]
         if sex == "female":
-            nm = name or c.get("shell") or "LynMeLekku"; f = os.path.join(a.get("female_shell_dir", ""), nm + ".nif")
+            nm = name or c.get("shell") or "BackLong"; f = os.path.join(a.get("female_shell_dir", ""), nm + ".nif")                 # default Back Long (newer than Lyn Me; user 2026-10-22)
             if nm == "LynMeLekku" or not os.path.exists(f): f = a["female_shell_nif"]                            # the original shape (or a style that is not installed)
             sh = [s for s in self.NifFile(f).shapes if s.name == "Lekku"][0]
             X = np.array(sh.verts) * SM.SK + SM.TR; N = np.array(sh.normals)

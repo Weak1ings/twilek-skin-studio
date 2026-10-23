@@ -44,7 +44,7 @@ def main():
     for sex in ("female", "male"):
         if not cfg[sex]["enabled"] or not cfg[sex]["head_dir"]: continue
         print("== %s ==" % sex); S.prepare(sex); S.write(sex, a.out); print("   %.0f s" % (time.time() - t))
-    print("done ->", os.path.join(a.out, "textures", "Twilek"))
+    sec = round(time.time() - t); print("done ->", os.path.join(a.out, "textures", "Twilek"), " (built in %s)" % ("%d min %02d s" % divmod(sec, 60) if sec >= 60 else "%d s" % sec))
 
 
 if __name__ == "__main__":

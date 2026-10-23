@@ -19,6 +19,12 @@
 !/make_skin_kit.py
 !/esp_patch.py
 !/facegen_refresh.py
+!/studio_fallback.py
+
+# the Studio's fallback references (studio_fallback.py; for an install without skin textures)
+!/data/
+/data/*
+!/data/studio_fallback/
 
 # the shared modules the Studio imports
 !/twilek_face_tool/

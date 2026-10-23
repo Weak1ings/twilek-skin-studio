@@ -10,18 +10,19 @@ Twi'lek Skin Studio - make the Twi'lek head maps and lekku colors for ANY skin s
 
 The preview shades head and lekku through the same simple pipeline, so a color or shading step between them shows up the way it does in game (it is a preview, not the game's renderer). Final color: check in game.
 """
-import json, os, sys, threading, traceback
+import json, os, sys, threading, time, traceback
 HERE = os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0, HERE)
 import qt_boot
 if not qt_boot.ensure_qt():
     sys.exit("PySide6 not found. Install it (pip install PySide6) or set STUDIO_QT_PATH to a folder that contains it.")
 import numpy as np
 from PySide6.QtCore import Qt, QThread, QTimer, Signal, QObject, QRectF
-from PySide6.QtGui import QColor, QPalette, QDesktopServices, QPainter, QPen
+from PySide6.QtGui import QColor, QPalette, QDesktopServices, QPainter, QPen, QImage
 from PySide6.QtCore import QUrl
 from PySide6.QtWidgets import (QApplication, QCheckBox, QColorDialog, QComboBox, QDialog, QFileDialog, QFormLayout, QFrame, QGridLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit, QMainWindow,
                                QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QSlider, QSplitter, QTabBar, QVBoxLayout, QWidget)
 import studio_core as C
+import modlist as M
 import studio_match as MT
 import studio_ear as EAR
 import studio_gl as G
@@ -195,7 +196,11 @@ class SexPanel(QWidget):
         self.autofit_info = QLabel(""); self.autofit_info.setWordWrap(True); self.autofit_info.setStyleSheet("color:#9aa1ad")
         rb = QHBoxLayout(); self.btn_undo = QPushButton("Undo auto match"); self.btn_undo.setEnabled(False); self.btn_reset = QPushButton("Reset sliders to defaults")
         self.btn_reset.setToolTip("Puts every slider of this tab (seam shading and lekku color) back to its default value. Folders and options stay."); rb.addWidget(self.btn_undo); rb.addWidget(self.btn_reset)
-        f.addWidget(self.btn_autofit); f.addWidget(self.cb_adv); f.addWidget(self.autofit_info); f.addLayout(rb)
+        self.cb_lit = QCheckBox("Then match with lighting (the lit 3D view, closer to the game)")
+        self.cb_lit.setToolTip("After the texture match, renders the lit 3D view from three hairline angles and corrects the gains until the head and the lekku look the same next to each other "
+                               "WITH the light: the lekku and the head react differently to light (normal maps, shine), so equal texture colors can still look different in game.")
+        self.cb_lit.setChecked(True)
+        f.addWidget(self.btn_autofit); f.addWidget(self.cb_adv); f.addWidget(self.cb_lit); f.addWidget(self.autofit_info); f.addLayout(rb)
         self._undo = None
         self.btn_autofit.clicked.connect(lambda: self.autofit.emit(self.cb_adv.isChecked())); self.btn_undo.clicked.connect(self.undo_auto); self.btn_reset.clicked.connect(self.reset_defaults)
         self.auto = QLabel("auto gain: -"); self.auto.setStyleSheet("color:#9aa1ad"); f.addWidget(self.auto)
@@ -297,8 +302,10 @@ class SexPanel(QWidget):
 
 
 class Main(QMainWindow):
+    logline = Signal(str)                             # log lines from worker threads (see log())
+
     def __init__(self, project=None, overwrite=None):
-        super().__init__(); self.setWindowTitle(APP); self.resize(1500, 920)
+        super().__init__(); self.setWindowTitle(APP); self.resize(1500, 920); self.logline.connect(self._append_log, Qt.QueuedConnection)
         self.proj_path = project; self.cfg = C.load_cfg(CFG_PATH); self.overwrite = os.path.abspath(overwrite) if overwrite else None
         if project and os.path.exists(project): C.merge_cfg(self.cfg, json.load(open(project, encoding="utf8")))
         self.S = None; self.jobs = []; self.prepared = {"female": False, "male": False}; self.cur = "female" if self.cfg["female"]["enabled"] else "male"
@@ -308,8 +315,9 @@ class Main(QMainWindow):
         self.panels = {s: SexPanel(s, self.cfg) for s in ("female", "male")}
         self.tabs = QTabBar(); self.tabs.addTab("Female"); self.tabs.addTab("Male"); self.tabs.setExpanding(False)
         left = QWidget(); lv = QVBoxLayout(left); lv.setContentsMargins(6, 6, 6, 6)
-        self.btn_auto = QPushButton("Auto: find my skins in the modlist and load them"); self.btn_auto.setMinimumHeight(34)
-        self.btn_auto.setToolTip("Finds the head textures that win in your load order (female and male), texconv, the Twi'lek meshes and the vanilla heads, fills everything in and loads it. Then adjust and press Build.")
+        self.setup_bar(lv)
+        self.btn_auto = QPushButton("Auto: find my skins and load them"); self.btn_auto.setMinimumHeight(34)
+        self.btn_auto.setToolTip("Finds the head textures that win in the load order above (female and male), texconv, the Twi'lek meshes and the vanilla heads, fills everything in and loads it. Then adjust and press Build.")
         self.btn_auto.setStyleSheet("QPushButton { background: #2f6fd6; color: white; font-weight: bold; } QPushButton:disabled { background: #3a3f49; color: #8a909c; }"); lv.addWidget(self.btn_auto); lv.addWidget(self.tabs)
         self.stack = QWidget(); sv = QVBoxLayout(self.stack); sv.setContentsMargins(0, 0, 0, 0)
         for p in self.panels.values(): sv.addWidget(p)
@@ -331,10 +339,10 @@ class Main(QMainWindow):
         for w in (self.cb_head, self.cb_shell, self.cb_flat, self.cb_nrm, self.tint): row.addWidget(w)
         row.addStretch(1)
         self.spin_label = QLabel("updating…"); self.spin_label.setStyleSheet("color:#9aa1ad"); self.spin_label.setVisible(False); self.spinner = Spinner(); row.addWidget(self.spin_label); row.addWidget(self.spinner)
-        self.cbusy = {"female": False, "male": False}; self.cpending = {"female": False, "male": False}; self.loading = {"female": False, "male": False}; self.matching = {"female": False, "male": False}
+        self.cbusy = {"female": False, "male": False}; self.cpending = {"female": False, "male": False}; self.loading = {"female": False, "male": False}; self.matching = {"female": False, "male": False}; self.building = False
         self._spin_timer = QTimer(self, interval=120); self._spin_timer.timeout.connect(self.update_spinner); self._spin_timer.start()
         # build bar
-        bar = QHBoxLayout(); rv.addLayout(bar); self.out = PathRow(True); self.out.set(self.overwrite or self.cfg["out_dir"]); bar.addWidget(QLabel("Output mod folder:")); bar.addWidget(self.out, 1)
+        bar = QHBoxLayout(); rv.addLayout(bar); self.out = PathRow(True); self.out.set(self.overwrite or self.cfg["out_dir"]); bar.addWidget(QLabel("Output folder:")); bar.addWidget(self.out, 1)
         self.btn_build = QPushButton("Build textures"); self.btn_build.clicked.connect(self.build); self.btn_open = QPushButton("Open folder"); self.btn_open.clicked.connect(self.open_out)
         self.btn_set = QPushButton("Settings…"); self.btn_set.clicked.connect(self.settings); self.btn_save = QPushButton("Save project…"); self.btn_save.clicked.connect(self.save_project); self.btn_openproj = QPushButton("Load project…"); self.btn_openproj.clicked.connect(self.load_project)
         self.btn_save.setToolTip("Saves all settings (folders, sliders, options) to a .json file. The Studio also remembers the last settings by itself when you close it."); self.btn_openproj.setToolTip("Loads a saved project: settings and sliders; then press 'Load / reload' on the skin set to read its textures")
@@ -355,8 +363,87 @@ class Main(QMainWindow):
         if miss: self.log("Missing reference files (open Settings…):\n  " + "\n  ".join(miss))
         if self.overwrite: self.setWindowTitle(APP + "  -  overwriting " + self.overwrite); self.log("Overwrite mode: the textures are written straight into  %s\\textures\\Twilek  (existing files are replaced)." % self.overwrite)
 
+    # ------------------------------------------------------------------ load order (which mod manager / profile / game folder Auto reads)
+    def setup_bar(self, lay):
+        """the Load order bar: every Mod Organizer 2 instance, Vortex staging folder and game folder found (modlist.discover_setups; the one the Studio is installed in
+        first), the MO2 profile, and Add… for one that was not found. The choice is saved (cfg 'setup'); None = where the Studio is installed (user, 2026-10-22)."""
+        box = QGroupBox("Load order"); g = QGridLayout(box); g.setContentsMargins(8, 6, 8, 6); g.setVerticalSpacing(4)
+        self.setup_combo = QComboBox(); self.setup_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon); self.setup_combo.setMinimumContentsLength(18)
+        self.setup_combo.setToolTip("Where Auto looks for your skins and for Twi'lek Race 2.0, and where the output goes.")
+        self.setup_add = QPushButton("Add…"); self.setup_add.setToolTip("A Mod Organizer 2 instance, a Vortex staging folder or the game folder that is not in the list")
+        self.profile_label = QLabel("Profile"); self.profile_combo = QComboBox(); self.profile_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon); self.profile_combo.setMinimumContentsLength(18)
+        self.setup_info = QLabel(); self.setup_info.setWordWrap(True); self.setup_info.setStyleSheet("color:#9aa1ad; font-size: 11px")
+        g.addWidget(self.setup_combo, 0, 0, 1, 2); g.addWidget(self.setup_add, 0, 2); g.addWidget(self.profile_label, 1, 0); g.addWidget(self.profile_combo, 1, 1, 1, 2); g.addWidget(self.setup_info, 2, 0, 1, 3)
+        g.setColumnStretch(1, 1); lay.addWidget(box)
+        self.setup_here = M.locate(C.APP); self.fill_setups()
+        self.setup_combo.activated.connect(lambda _: self.setup_changed(True)); self.profile_combo.activated.connect(lambda _: self.setup_changed()); self.setup_add.clicked.connect(self.add_setup)
+
+    def fill_setups(self, select=None):
+        """select: (kind, path) to show; default the saved choice, else where the Studio is installed"""
+        saved = self.cfg.get("setup") or {}
+        cur = select or ((saved["kind"], saved["path"]) if saved.get("path") else self.setup_here)
+        found = M.discover_setups(self.cfg.get("extra_setups") or [], start=C.APP)
+        if cur and os.path.exists(cur[1]) and not any(k == cur[0] and os.path.normcase(p) == os.path.normcase(cur[1]) for k, p in found): found.append(cur)
+        self.setup_combo.clear()
+        for k, p in found:
+            here = self.setup_here and k == self.setup_here[0] and os.path.normcase(p) == os.path.normcase(self.setup_here[1])
+            self.setup_combo.addItem(M.describe(k, p) + ("   [the Studio is installed here]" if here else ""), (k, p))
+            self.setup_combo.setItemData(self.setup_combo.count() - 1, M.describe(k, p), Qt.ToolTipRole)
+        if not found: self.setup_combo.addItem("No mod manager or game folder found: use Add…", None)
+        i = next((n for n, (k, p) in enumerate(found) if cur and k == cur[0] and os.path.normcase(p) == os.path.normcase(cur[1])), 0)
+        self.setup_combo.setCurrentIndex(i); self.fill_profiles(saved.get("profile", "") if not select else ""); self.show_setup()
+
+    def fill_profiles(self, profile=""):
+        d = self.setup_combo.currentData(); mo2 = bool(d) and d[0] == M.MO2
+        self.profile_label.setVisible(mo2); self.profile_combo.setVisible(mo2); self.profile_combo.clear()
+        if not mo2: return
+        sel = M.read_ini(d[1]).get("selected_profile", "")
+        self.profile_combo.addItem("The profile selected in MO2 (%s)" % sel if sel else "The profile selected in MO2", "")
+        for n in M.mo2_profiles(d[1]): self.profile_combo.addItem(n, n)
+        self.profile_combo.setCurrentIndex(max(0, self.profile_combo.findData(profile)))
+
+    def chosen_setup(self):
+        """(kind, path, profile) shown in the bar, or None"""
+        d = self.setup_combo.currentData()
+        return (d[0], d[1], self.profile_combo.currentData() or "" if d[0] == M.MO2 else "") if d else None
+
+    def show_setup(self):
+        """one line under the bar: what Auto will read and where the output goes"""
+        ch = self.chosen_setup()
+        if not ch: self.setup_info.setText("Auto needs a load order: add your Mod Organizer 2 instance, Vortex staging folder or game folder."); return
+        try:
+            ml = M.open_setup(*ch)
+            what = ("profile '%s': %d enabled mods" % (ml.profile, len([n for n, _ in ml.mods if n != "overwrite"]))) if ch[0] == M.MO2 else \
+                   ("%d mods in the staging folder" % len(ml.mods)) if isinstance(ml, M.VortexSetup) and ml.staging else "the files in the game's Data folder"
+            out = ml.output_dir(); tw = ml.twilek_mod(C.PLUGIN)
+            self.setup_info.setText("Auto reads %s.%s  Output: %s" % (what, "" if tw else "  Twi'lek Race 2.0 is NOT installed (or not enabled) here.", out or "(none)"))
+        except Exception as e: self.setup_info.setText("This load order could not be read: %s" % e)
+
+    def setup_changed(self, new_setup=False):
+        if new_setup: self.fill_profiles("")
+        ch = self.chosen_setup()
+        here = ch and self.setup_here and ch[0] == self.setup_here[0] and os.path.normcase(ch[1]) == os.path.normcase(self.setup_here[1]) and not ch[2]
+        self.cfg["setup"] = None if (not ch or here) else {"kind": ch[0], "path": ch[1], "profile": ch[2]}       # where the Studio is installed: not stored, it follows the install
+        self.show_setup(); self.persist()
+        if ch: self.log("load order: %s%s  (press Auto to read it)" % (M.describe(ch[0], ch[1]), ", profile '%s'" % ch[2] if ch[2] else ""))
+
+    def add_setup(self):
+        f = QFileDialog.getExistingDirectory(self, "Choose a Mod Organizer 2 instance, a Vortex staging folder or the game folder")
+        if not f: return
+        try: k, p = M.read_setup(f)
+        except ValueError as e: QMessageBox.warning(self, APP, str(e)); return
+        ex = self.cfg.setdefault("extra_setups", [])
+        if not any(os.path.normcase(x) == os.path.normcase(p) for x in ex): ex.append(p)
+        self.fill_setups(select=(k, p)); self.setup_changed()
+
     # ------------------------------------------------------------------ helpers
-    def log(self, s): self.logw.appendPlainText(s)
+    def log(self, s):
+        """the Session logs from worker threads too (vanilla head check, lekku detail, seam blend): the text widget may only be changed in the GUI thread,
+        so those lines are queued (a direct call crashed in Qt's QTextEngine, 2026-10-22)"""
+        if QThread.currentThread() == self.thread(): self._append_log(s)
+        else: self.logline.emit(s)
+
+    def _append_log(self, s): self.logw.appendPlainText(s)
 
     def missing_assets(self, sex=None):
         a = self.cfg["assets"]; need = [("texconv", self.cfg["texconv"])]
@@ -503,8 +590,8 @@ class Main(QMainWindow):
     def update_spinner(self):
         """spin while any preview computation is running, queued or about to start (slider just moved)"""
         ld = [s_ for s_, v in self.loading.items() if v]; am = [s_ for s_, v in self.matching.items() if v]
-        on = bool(ld) or bool(am) or any(self.busy.values()) or any(self.cbusy.values()) or any(self.cpending.values()) or any(self.pending.values()) or any(t.isActive() for t in self.debounce.values())
-        self.spin_label.setText(("loading the %s skin set …" % " and ".join(ld)) if ld else ("matching the %s lekku to the head …" % " and ".join(am)) if am else "updating…")
+        on = self.building or bool(ld) or bool(am) or any(self.busy.values()) or any(self.cbusy.values()) or any(self.cpending.values()) or any(self.pending.values()) or any(t.isActive() for t in self.debounce.values())
+        self.spin_label.setText("building the textures …" if self.building else ("loading the %s skin set …" % " and ".join(ld)) if ld else ("matching the %s lekku to the head …" % " and ".join(am)) if am else "updating…")
         self.spinner.set_spinning(on); self.spin_label.setVisible(on)
 
     def refresh_colour(self, sex):
@@ -529,8 +616,72 @@ class Main(QMainWindow):
 
     def autofit_done(self, sex, res, S):
         self.matching[sex] = False; self.panels[sex].btn_autofit.setEnabled(True)
-        if S is self.S: self.panels[sex].apply_auto(res)
+        if S is self.S:
+            self.panels[sex].apply_auto(res)
+            if self.panels[sex].cb_lit.isChecked(): QTimer.singleShot(0, lambda s_=sex: self.lit_match(s_))
         self.update_spinner()
+
+    def sync_colour(self, sex):
+        """the preview lekku color for the current sliders, computed NOW (the matchers render right after changing the gains; refresh_colour runs in the background)"""
+        S = self.S; running = self.cbusy[sex]; params = self.panels[sex].colour_params(); lk, g, auto = S.colour(sex, size=1024, **params)
+        self.coloured(sex, (lk, g, auto, C.F.face_mean(S.state[sex]["dif"]), C.F.face_mean(lk)), S)
+        if running: self.cbusy[sex] = True; self.cpending[sex] = True                            # a background result still on its way is followed by one with these values
+
+    LIT_VIEWS = ((145, 24, 0.65, (0, -2, 5)), (-145, 24, 0.65, (0, -2, 5)), (180, 72, 0.7, (0, -2, 3)))
+
+    def lit_match(self, sex, iters=6):
+        """correct the gains so the head and the lekku agree in the LIT 3D view: pairs along the projected hairline (one per 3 unit cell), head pixels vs lekku pixels next to each
+        other; lit brightness follows the gain about ^2.2 (as in Match by points)"""
+        if not self.prepared.get(sex): return
+        if self.cur != sex: self.tabs.setCurrentIndex(0 if sex == "female" else 1)
+        v = self.view; saved = (v.yaw, v.pitch, v.distance, v.target.copy()); p = self.panels[sex]
+        try:
+            tr = self.S.transition(sex, 1024); band = (tr.arc >= 0.3) & (tr.arc <= 3.5) & (tr.hdist <= 1.5)
+            if int(band.sum()) < 50: self.log("lit match: no hairline found"); return
+            cell = np.floor(tr.pos[band] / 3.0).astype(np.int64); _, inv = np.unique(cell, axis=0, return_inverse=True); inv = inv.ravel(); n = int(inv.max()) + 1
+            cnt = np.bincount(inv, minlength=n).astype(float); P = np.stack([np.bincount(inv, tr.pos[band][:, k], n) / np.maximum(cnt, 1) for k in range(3)], 1)[cnt >= 6]
+            W = 1600; H = max(300, int(W * v.height() / max(1, v.width()))); R = max(8, W // 120)
+            def grab(flat, shell=True):
+                was = v.visible["shell"]; v.visible["shell"] = shell
+                try: im = v.render_image(W, H, flat=flat, normals=False).convertToFormat(QImage.Format.Format_RGB888)
+                finally: v.visible["shell"] = was
+                return np.frombuffer(im.constBits(), np.uint8).reshape(H, im.bytesPerLine())[:, :W * 3].reshape(H, W, 3).astype(np.float32)
+            setup = []                                                                       # per view: (head mask, lekku mask, sample windows)
+            for args in self.LIT_VIEWS:
+                v.view(*args); a, b = grab(True), grab(True, shell=False); bg = np.array([v.background.red(), v.background.green(), v.background.blue()], np.float32)
+                lek = np.abs(a - b).max(2) > 0; head = ~lek & (np.abs(b - bg).max(2) > 0)
+                proj, view = v._matrices(W, H); M = np.array((proj * view).data(), float).reshape(4, 4).T
+                c = np.c_[P, np.ones(len(P))] @ M.T; ok = c[:, 3] > 1e-6; ndc = c[ok, :3] / c[ok, 3:4]
+                xs, ys = (ndc[:, 0] * 0.5 + 0.5) * W, (0.5 - ndc[:, 1] * 0.5) * H; win = []
+                yy, xx = np.mgrid[-R:R + 1, -R:R + 1]; disk = (xx * xx + yy * yy) <= R * R
+                for x, y in zip(xs.astype(int), ys.astype(int)):
+                    if x < R or y < R or x >= W - R or y >= H - R: continue
+                    sl = (slice(y - R, y + R + 1), slice(x - R, x + R + 1)); hm, lm = head[sl] & disk, lek[sl] & disk
+                    if hm.sum() >= 0.12 * disk.sum() and lm.sum() >= 0.12 * disk.sum(): win.append((sl, hm, lm))
+                setup.append((args, win))
+            npairs = sum(len(w) for _, w in setup)
+            if npairs < 8: self.log("lit match: only %d hairline points visible next to the head; kept the texture match" % npairs); return
+            params = p.colour_params(); cur = np.array(params["gain_mult"], float); base = cur.copy(); first = None
+            meas = dict(params, transition=0.0, detail=0.0, grain=0.0)                       # measured like the texture match: the Transition carries the head's own color onto
+            def show(g):                                                                     # the lekku base, which no gain moves (the gains then ran away, 2026-10-19)
+                lk, _, _ = self.S.colour(sex, size=1024, **dict(meas, gain_mult=[float(x) for x in g])); v.set_texture("shell.diffuse", lk)
+            for it in range(iters):
+                show(cur); q = []
+                for args, win in setup:
+                    v.view(*args); img = grab(False)
+                    for sl, hm, lm in win: q.append(img[sl][lm].mean(0) / np.maximum(img[sl][hm].mean(0), 1.0))
+                q = np.array(q, float); ratio = np.median(q, 0)                                          # lekku / head, lit
+                if first is None: first = ratio.copy()
+                if np.max(np.abs(ratio - 1)) < 0.01: break
+                cur = np.clip(cur * ratio ** (-1.0 / 2.2), np.maximum(base * 0.75, 0.5), np.minimum(base * 1.35, 1.6))   # at most -25 / +35 % on the texture match
+            for s_, g_ in zip(p.gain, cur): s_.set(min(max(g_, s_.s.minimum() * s_.step), s_.s.maximum() * s_.step))
+            p._gall_last = 1.0; p.gall.set(1.0); p.pull(); self.sync_colour(sex)                 # the preview with every setting again (Transition, detail, grain)
+            txt = "Lit match: %d points in 3 views; lekku / head with lighting was %s, now %s." % (npairs, np.round(first, 3).tolist(), np.round(ratio, 3).tolist())
+            self.log("lit match (%s): gains -> %s; %s" % (sex, np.round(cur, 3).tolist(), txt)); p.autofit_info.setText(p.autofit_info.text() + " " + txt)
+        except Exception as e:
+            self.log("lit match failed: %s: %s" % (type(e).__name__, e))
+        finally:
+            v.yaw, v.pitch, v.distance, v.target = saved; v.update(); self.persist()
 
     def autofit_failed(self, sex, text):
         self.matching[sex] = False; self.panels[sex].btn_autofit.setEnabled(True); self.log("auto match failed: " + text.splitlines()[0])
@@ -576,7 +727,7 @@ class Main(QMainWindow):
             def apply_gain(h, g):
                 p = main.panels[sex]
                 for s_, v in zip(p.gain, g): s_.set(min(max(v, s_.s.minimum() * s_.step), s_.s.maximum() * s_.step))
-                p._gall_last = 1.0; p.gall.set(1.0); p.pull(); main.refresh_colour(sex); main.view.repaint()
+                p._gall_last = 1.0; p.gall.set(1.0); p.pull(); main.sync_colour(sex); main.view.repaint()      # synchronous: the dialog renders right after
             def render(h, lit=False):
                 if main.cur != sex: main.tabs.setCurrentIndex(0 if sex == "female" else 1)
                 W = 2400; H = max(300, int(W * main.view.height() / max(1, main.view.width())))
@@ -649,14 +800,20 @@ class Main(QMainWindow):
         for s in todo: self.panels[s].pull()
         self.cfg["out_dir"] = self.out.text(); out = self.cfg["out_dir"]
         if not out: QMessageBox.warning(self, APP, "Choose an output folder."); return
-        self.btn_build.setEnabled(False); self.prog.setRange(0, 1000); sess = self.S
+        self.btn_build.setEnabled(False); self.prog.setRange(0, 1000); sess = self.S; self.building = True; self.build_t0 = time.monotonic(); self.update_spinner()     # the wheel turns for the whole build (user, 2026-10-22)
         def run(log, prog):
             for i, s in enumerate(todo):
                 log("== building %s ==" % s); sess.write(s, out, log=log, progress=lambda f, i=i: prog((i + f) / len(todo)))
             return out
         j = Job(run, self); self.jobs.append(j); j.line.connect(self.log); j.progress.connect(lambda f: self.prog.setValue(int(f * 1000)))
-        j.failed.connect(lambda t: (self.btn_build.setEnabled(True), self.log("FAILED: " + t), QMessageBox.warning(self, APP, t.splitlines()[0])))
-        j.done.connect(lambda o: (self.btn_build.setEnabled(True), self.prog.setValue(1000), self.log("done -> " + os.path.join(o, "textures", "Twilek")))); j.start()
+        j.failed.connect(lambda t: (self.log("FAILED (after %s): %s" % (self.build_finished(), t)), QMessageBox.warning(self, APP, t.splitlines()[0])))
+        j.done.connect(lambda o: (self.prog.setValue(1000), self.log("done -> %s  (built in %s)" % (os.path.join(o, "textures", "Twilek"), self.build_finished())))); j.start()
+
+    def build_finished(self):
+        """the build ended: button back, spinner off -> how long it took ('1 min 23 s'; user, 2026-10-22: show the build time in the log)"""
+        self.building = False; self.btn_build.setEnabled(True); self.update_spinner()
+        sec = time.monotonic() - getattr(self, "build_t0", time.monotonic())
+        return ("%d min %02d s" % divmod(round(sec), 60)) if sec >= 60 else "%.0f s" % sec
 
     def open_out(self):
         p = self.out.text()

@@ -44,7 +44,10 @@ def data_files(app):
     shutil.copyfile(os.path.join(ROOT, "_CONVERTED_BACKUP", "meshes", "Twilek", "Twi'lekFHead.nif"), os.path.join(d, "Twi'lekFHead.nif"))   # the head BEFORE the ear reshape (the Studio reshapes it)
     sys.path.insert(0, SRC_FACE); import lekku_uv as LU
     for sex in ("female", "male"): shutil.copyfile(LU.PLAN_FILE % sex, os.path.join(d, os.path.basename(LU.PLAN_FILE % sex)))   # the lekku layout (lekku_uv): pieces for the detail synthesis
-    print("data: original head + %s" % ", ".join(os.path.basename(LU.PLAN_FILE % s) for s in ("female", "male")))
+    fb = os.path.join(HERE, "data", "studio_fallback")                                      # the references for an install without skin textures (tools/studio_fallback.py)
+    if not os.path.isdir(fb): raise SystemExit("missing %s: run tools/studio_fallback.py <release FOMOD folder>" % fb)
+    shutil.copytree(fb, os.path.join(d, "fallback"), dirs_exist_ok=True)
+    print("data: original head + %s + fallback references" % ", ".join(os.path.basename(LU.PLAN_FILE % s) for s in ("female", "male")))
     bin_ = os.path.join(app, "bin"); os.makedirs(bin_, exist_ok=True)
     tc = next((p for p in TEXCONV_CANDIDATES if os.path.exists(p)), None)
     if not tc: raise SystemExit("texconv.exe not found in: %s" % TEXCONV_CANDIDATES)

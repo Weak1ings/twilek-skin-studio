@@ -105,7 +105,7 @@ class MatchDialog(QDialog):
                         "Use the 3D view for the match and a screenshot only for a final check.")
         self.help.setWordWrap(True); v.addWidget(self.help)
         row = QHBoxLayout(); v.addLayout(row)
-        for text, fn in (("Open screenshot…", self.open_file), ("Paste screenshot", self.paste), ("Grab the 3D view", self.use_view), ("Clear points", self.clear)):
+        for text, fn in (("Open screenshot…", self.open_file), ("Paste screenshot", self.paste), ("Grab the 3D view", self.use_view), ("Grab the 3D view with lighting", self.use_view_lit), ("Clear points", self.clear)):
             b = QPushButton(text); b.clicked.connect(fn); row.addWidget(b)
         row.addWidget(QLabel("Patch radius (px):")); self.rad = QSpinBox(); self.rad.setRange(1, 60); self.rad.setValue(8); self.rad.valueChanged.connect(self.recompute); row.addWidget(self.rad)
         row.addWidget(QLabel("Response k:")); self.k = QDoubleSpinBox(); self.k.setRange(1.0, 4.0); self.k.setSingleStep(0.1); self.k.setValue(DEFAULT_K); self.k.valueChanged.connect(self.recompute); row.addWidget(self.k)
@@ -134,6 +134,9 @@ class MatchDialog(QDialog):
     def set_qimage(self, im: QImage, source):
         w, h = im.width(), im.height(); ptr = im.constBits(); arr = np.frombuffer(ptr, np.uint8).reshape(h, im.bytesPerLine())[:, :w * 3].reshape(h, w, 3).copy()
         self.source = source; self.clear(); self.view.set_image(arr); self.note.setText("Click the SKIN point first." if source == "screenshot" else "Click the SKIN point first (3D view: the correction iterates until the two agree).")
+
+    def use_view_lit(self):
+        self.lit.setChecked(True); self.use_view()                                  # the lit view: compared (and corrected) with the shading, closer to the game
 
     def use_view(self):
         rgb = self.host.render(self.lit.isChecked()); self.source = "view"; self.clear(); self.view.set_image(rgb); self.note.setText("Click the SKIN point first (3D view: the correction iterates until the two agree).")
