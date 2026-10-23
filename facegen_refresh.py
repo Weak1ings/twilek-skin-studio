@@ -39,11 +39,21 @@ def _copy_nodes(src, dst, drop=()):
     for nd in list(src.nodes.values()):
         if nd.blockname in NODE_TYPES and nd.name not in drop: make(nd)                    # src.nodes also lists the shapes: those are rebuilt as shapes
     from pyn.pynifly import NiStringExtraData
-    for nd in [src.rootNode] + [nd for nd in src.nodes.values() if nd.blockname in NODE_TYPES and (nd.id == src.root.id or nd.name in made)]:   # string extra data (the CK's SMP link on the root)
+    for nd in [src.rootNode] + [nd for nd in src.nodes.values() if nd.blockname in NODE_TYPES and nd.id != src.root.id and nd.name in made]:   # string extra data (the CK's SMP link on the root; a named root is also in src.nodes: once)
         to = dst.rootNode if nd.id == src.root.id else made[nd.name]
         for e in nd.extra_data():
             if type(e).__name__ == "NiStringExtraData": NiStringExtraData.New(dst, name=e.name, string_value=e.string_data, parent=to)
     return made
+
+
+def _bone_xf(name, mesh):
+    """the transform for a bone node the FaceGen head does not have yet: a skeleton bone (NPC ...) like the Creation Kit writes them - the position only, identity
+    rotation (a bind rotation there gave Oola the brown face, 2026-10-21); other bones (physics) as in the mesh"""
+    nd = mesh.nodes.get(name)
+    if nd is None: return None
+    if not name.startswith("NPC "): return nd.transform
+    from pyn.structs import TransformBuf
+    t = TransformBuf(); t.set_identity(); t.translation = nd.transform.translation; return t
 
 
 def _parent_in(src, made, dst, sh):
@@ -148,7 +158,8 @@ def refresh(nif, edid, mesh, log=print):
     if old.name == edid and len(old.verts) == len(lk.verts) and np.allclose(np.array(old.verts), np.array(lk.verts), atol=1e-4) and np.allclose(np.array(old.uvs), np.array(lk.uvs), atol=1e-6): return False
     bare = {s.name for s in src.shapes if s.properties.shaderPropertyID == NODEID_NONE}          # colliders: pyNifly gives every new shape a shader; stripped again after saving (nif_strip)
     tmp = nif + ".refresh.nif"; dst = NifFile(); dst.initialize("SKYRIMSE", tmp, root_type=src.root.blockname, root_name=src.rootName); dst.root.flags = src.root.flags
-    drop = set(old.bone_names) - {b for s in src.shapes if s is not old for b in s.bone_names}   # bones only the old lekku used (a RaceMenu export: FSMP's renamed physics bones); the new lekku brings its own
+    drop = {b for b in set(old.bone_names) - {b for s in src.shapes if s is not old for b in s.bone_names}   # bones only the old lekku used (a RaceMenu export: FSMP's renamed physics bones); the new lekku brings its own
+            if not b.startswith("NPC ")}                         # skeleton bones stay as the head has them (identity rotation): recreated from the lekku mesh they got its bind rotation -> Oola's brown face, 2026-10-21
     made = _copy_nodes(src, dst, drop)
     for sh in src.shapes:
         rep = sh is old or sh.name == old.name; gs, gn = (lk, h) if rep else (sh, src)
@@ -175,12 +186,16 @@ def refresh(nif, edid, mesh, log=print):
             new.has_alpha_property = True; a = new.alpha_property; a.properties.flags = sh.alpha_property.properties.flags; a.properties.threshold = sh.alpha_property.properties.threshold; new.save_alpha_property()
         new.skin(); new.transform = gs.transform; new.set_global_to_skin(gs.global_to_skin)
         bones = [b for b, vw in gs.bone_weights.items() if vw]
-        for b in bones: new.add_bone(b, gn.nodes[b].transform if b in gn.nodes else None)
+        for b in bones: new.add_bone(b, _bone_xf(b, gn) if rep and b not in made else (gn.nodes[b].transform if b in gn.nodes else None))
         for b in bones: new.set_skin_to_bone_xform(b, gs.get_shape_skin_to_bone(b))
         for b in bones: new.setShapeWeights(b, gs.bone_weights[b])
         if gs.partitions: new.set_partitions(gs.partitions, gs.partition_tris)
         st = F.block_types(mesh) if rep else types
         if st[(gs.properties.skinInstanceID)] == "NiSkinInstance": new.demote_skin_instance()
+        if not rep:
+            from pyn.pynifly import NiStringExtraData
+            for e in sh.extra_data():                                                        # the shape's own string extra data (a collider's BODYTRI link)
+                if type(e).__name__ == "NiStringExtraData": NiStringExtraData.New(dst, name=e.name, string_value=e.string_data, parent=new)
     dst.save()
     if bare: from nif_strip import strip_shaders; strip_shaders(tmp, names=bare); NifFile(tmp).save()      # re-saved: nifly deletes the unhooked shader blocks
     _same_parents(src, tmp, {old.name: edid}, made, [b for b, vw in lk.bone_weights.items() if vw])
@@ -230,6 +245,9 @@ def replace_geometry(nif, shape_name, geo, log=print):
         for b in bones: new.setShapeWeights(b, W[b])
         if sh.partitions: new.set_partitions(sh.partitions, (geo.get("partition_tris") if rep else sh.partition_tris))
         if types[sh.properties.skinInstanceID] == "NiSkinInstance": new.demote_skin_instance()
+        from pyn.pynifly import NiStringExtraData
+        for e in sh.extra_data():                                                            # the shape's own string extra data (a collider's BODYTRI link)
+            if type(e).__name__ == "NiStringExtraData": NiStringExtraData.New(dst, name=e.name, string_value=e.string_data, parent=new)
     dst.save()
     if bare: from nif_strip import strip_shaders; strip_shaders(tmp, names=bare); NifFile(tmp).save()      # re-saved: nifly deletes the unhooked shader blocks
     _same_parents(src, tmp)
