@@ -14,6 +14,8 @@ normal maps and installed heads from there.
 
 ![The male tab: a male skin set with the Male Back Regular lekku](docs/images/studio-male-back.jpg)
 
+![Manual Skin Tone matching process](docs/images/studio-male-tonematching.jpg)
+
 ## Layout
 
 | Path | What |
