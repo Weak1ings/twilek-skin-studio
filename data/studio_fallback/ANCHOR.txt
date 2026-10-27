@@ -1,0 +1,4 @@
+Skin Studio fallback references, FROZEN (2026-10-26).
+Female: the BnP lekku of release rel122 (2026-10-24, the sets the first lighting-matched rebuild rel124 started from), remapped from layout v7 to v9.
+Male: the SkySight lekku as used for rel131 (stable since rel124: its lighting match is ~1.0, so it never drifted).
+Do not regenerate them from a release built with these references: the lighting match compounds every round (the female BnP lekku got lighter further down: 75 -> 105).

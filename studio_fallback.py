@@ -16,8 +16,11 @@ OUT = os.path.join(HERE, "data", "studio_fallback")
 PAIRS = {"female": ("20 Skin BnP", "FemaleLekku.dds", "femalehead.dds"), "male": ("21 Male SkySight", "MaleLekku.dds", "malehead.dds")}
 
 
-def main(rel):
+def main(rel, force=False):
     import lekku_tex as LT, twilek_face_tool as F
+    anchor = os.path.join(OUT, "ANCHOR.txt")
+    if os.path.exists(anchor) and not force:                                                    # frozen references (2026-10-26): regenerated from a release whose sets were BUILT from them,
+        raise SystemExit("studio_fallback: the references are frozen (%s). --force to replace them anyway" % anchor)   # the lighting match compounded every round (lekku 75 -> 105)
     os.makedirs(OUT, exist_ok=True)
     for sex, (opt, lekku, head) in PAIRS.items():
         d = os.path.join(rel, "files", opt, "Textures", "Twilek")
@@ -29,4 +32,4 @@ def main(rel):
 
 
 if __name__ == "__main__":
-    main(sys.argv[1])
+    main(sys.argv[1], "--force" in sys.argv[2:])
