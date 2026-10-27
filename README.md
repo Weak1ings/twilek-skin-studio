@@ -3,8 +3,8 @@
 The skin tool of **Twi'lek Race 2.0** (Skyrim Special Edition): it fits the Twi'lek head and lekku to any skin set. It builds the head textures with the hairline
 shading, removes the human ear from the female maps, and matches the lekku color to the skin, with a live 3D preview.
 
-The Studio is installed with the mod (installer option "Skin Studio", `<mod>/tools/Twilek Skin Studio`) and reads the mod's own lekku meshes, lekku color and
-normal maps and installed heads from there.
+The Studio is a separate download that requires Twi'lek Race 2.0. It is installed like a mod (`<mod>/tools/Twilek Skin Studio`) with Mod Organizer 2 or
+Vortex, or into the game's Data folder without a mod manager, and reads the Twi'lek mod's own lekku meshes, lekku color and normal maps and installed heads.
 
 ## Screenshots
 
@@ -20,10 +20,11 @@ normal maps and installed heads from there.
 
 | Path | What |
 | --- | --- |
-| `skin_studio/` | the program: `studio_app.py` (window + 3D view), `studio_core.py` (engine), `studio_cli.py` (command line), `studio_gl.py` (OpenGL preview), `studio_match.py`, `studio_transition.py`, `studio_ear.py`, `modlist.py` (Mod Organizer 2); `_*.py` are development tests |
-| `twilek_face_tool/` | shared modules: head maps and ear work (`twilek_skin_match.py`, `twilek_face_tool.py`, `twilek_ear_detect.py`, `make_hd_head.py`), lekku layout and textures (`lekku_uv.py`, `lekku_detail.py`, `lekku_color.py`, `lekku_tex.py`), BSA reading; `data/lekku_layout_v7_*.json` = the lekku texture layout; `pynlib/` = PyNifly (vendored) |
-| `build_studio_exe.py` | packages `TwilekSkinStudio.exe` with PyInstaller (needs `_studio_build/venv` with numpy, scipy, Pillow, PySide6, pyinstaller) |
-| `studio_readme.py`, `make_skin_kit.py`, `zip_studio.py` | the README, the image-editor layers and the zip of the packaged Studio |
+| `skin_studio/` | the program: `studio_app.py` (window + 3D view), `studio_core.py` (engine), `studio_cli.py` (command line), `studio_gl.py` (OpenGL preview), `studio_match.py`, `studio_transition.py`, `studio_ear.py`, `modlist.py` (Mod Organizer 2, Vortex, game folder); `_*.py` are development tests |
+| `twilek_face_tool/` | shared modules: head maps and ear work (`twilek_skin_match.py`, `twilek_face_tool.py`, `twilek_ear_detect.py`, `make_hd_head.py`), lekku layout and textures (`lekku_uv.py`, `lekku_detail.py`, `lekku_color.py`, `lekku_tex.py`), BSA reading; `data/lekku_layout_v9_*.json` = the lekku texture layout (v7 kept for reference); `pynlib/` = PyNifly (vendored) |
+| `build_studio_exe.py` | packages `TwilekSkinStudio.exe` with PyInstaller (see "Building the program" below) |
+| `studio_readme.py`, `make_skin_kit.py`, `zip_studio.py`, `zip_studio_output.py` | the README, the image-editor layers, the zip of the packaged Studio and the empty "Twi'lek Skin Studio Output" mod |
+| `data/studio_fallback/` | the lekku colour references for an install without skin textures (frozen: see `ANCHOR.txt`) |
 | `third_party/` | the source code of the bundled `NiflyDLL.dll`: PyNifly 29.1.0's NiflyDLL project and the nifly library it compiles in (both unmodified, GPL-3.0; see each folder's `SOURCE.txt`) |
 | `docs/images/` | the screenshots above |
 
@@ -36,6 +37,39 @@ python skin_studio/studio_app.py
 ```
 
 `TWILEK_MOD` stands in for the install the packaged program sits in.
+
+## Building the program
+
+The release (`TwilekSkinStudio.exe` with Python and every library inside) is built with PyInstaller on Windows 10/11, 64 bit. Requirements: Python 3.13
+(the release uses 3.13.12) and Git (the build writes the source-code zip from `git ls-files`).
+
+1. Clone the repository and open a command prompt in it:
+   ```
+   git clone https://github.com/Weak1ings/twilek-skin-studio.git
+   cd twilek-skin-studio
+   ```
+2. Create the build environment `_studio_build\venv` in the repository folder and install the libraries (the release uses PySide6 6.12, numpy 2.5,
+   scipy 1.18, Pillow 12.3 and PyInstaller 6.22):
+   ```
+   py -3.13 -m venv _studio_build\venv
+   _studio_build\venv\Scripts\python -m pip install numpy scipy pillow PySide6 pyinstaller
+   ```
+3. Download the released Skin Studio (`Twi'lek Skin Studio - <version>.zip`) and extract it to a folder outside the repository. Its
+   `tools\Twilek Skin Studio` folder supplies the three files the repository does not carry: the original Twi'lek head mesh (`data\Twi'lekFHead.nif`),
+   the image-editor layers (`resources\layers`) and `bin\texconv.exe` (Microsoft DirectXTex, MIT licence).
+4. Build with the environment's Python:
+   ```
+   _studio_build\venv\Scripts\python build_studio_exe.py --assets "<extracted release>\tools\Twilek Skin Studio"
+   ```
+   A different `texconv.exe` can be given with `--texconv <path>` or the `TEXCONV` environment variable.
+
+The result is the folder `Twilek Skin Studio\` in the repository: `TwilekSkinStudio.exe`, `_internal\`, `data\` (the head, the lekku layout and the
+fallback references), `bin\`, `resources\`, `source\`, the licence files and the README. The build ends with the program's self-test
+(`TwilekSkinStudio.exe --selftest`, written to `work\selftest.txt`); "selftest exit code 0" means it passed. `python zip_studio.py` then packages the folder
+as the installable download, and `python zip_studio_output.py` makes the empty output mod (both zips are written next to the repository folder;
+an output path can be given as the first argument).
+
+Without `--assets`, the script makes the head, the layers and texconv from the project folders around this repository (the author's setup).
 
 ## Licence
 

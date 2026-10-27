@@ -2,9 +2,14 @@
 """
 build_studio_exe - package the Twi'lek Skin Studio as a self-contained program: tools/Twilek Skin Studio/TwilekSkinStudio.exe
 
-  python tools/build_studio_exe.py            (needs _studio_build/venv: python -m venv _studio_build/venv; pip install numpy scipy pillow PySide6 pyinstaller)
+  python build_studio_exe.py [--assets <released Studio folder>] [--texconv <texconv.exe>]
+      needs the build environment _studio_build/venv (in this folder, or one level up): python -m venv _studio_build/venv, then
+      _studio_build/venv/Scripts/python -m pip install numpy scipy pillow PySide6 pyinstaller
+      --assets: the files the repository does not carry - the original Twi'lek head (data/Twi'lekFHead.nif), the image-editor layers (resources/layers)
+      and texconv (bin/texconv.exe) - taken from an extracted release of the Studio ('tools/Twilek Skin Studio' in 'Twi'lek Skin Studio - <version>.zip').
+      Without it they are made from the project folders around this one (the author's setup).
 
-Result (this folder is also what the 'Skin Kit' option of the installer copies to <mod>/tools/Twilek Skin Studio):
+Result (zip_studio.py packages this folder as the 'Twi'lek Skin Studio' download; it installs to <mod>/tools/Twilek Skin Studio):
   TwilekSkinStudio.exe + _internal/   the program with Python, numpy, scipy, Pillow, PySide6 and PyNifly inside (nothing to install)
   data/                               the original Twi'lek head (before the ear reshape) and the lekku layout; everything else comes from the Twi'lek Race 2.0 install
   bin/texconv.exe                     Microsoft DirectXTex texconv (MIT licence) for writing the .dds files
@@ -12,10 +17,13 @@ Result (this folder is also what the 'Skin Kit' option of the installer copies t
   work/                               the only place the program writes to besides your output folder (settings, the vanilla heads read from your BSA, ear masks)
   README - Twilek Skin Studio.txt
 """
-import os, shutil, subprocess, sys
+import argparse, os, shutil, subprocess, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__)); ROOT = os.path.normpath(os.path.join(HERE, ".."))
-BUILD = os.path.join(ROOT, "_studio_build"); VENV_PY = os.path.join(BUILD, "venv", "Scripts", "python.exe")
+BUILD = next((b for b in (os.path.join(HERE, "_studio_build"), os.path.join(ROOT, "_studio_build")) if os.path.exists(os.path.join(b, "venv", "Scripts", "python.exe"))),
+             os.path.join(HERE, "_studio_build"))                                             # a clone of the repository: here; the author's project: one level up
+VENV_PY = os.path.join(BUILD, "venv", "Scripts", "python.exe")
+ASSETS = None; TEXCONV = None                                                                   # --assets / --texconv (main)
 APPDIR = os.path.join(HERE, "Twilek Skin Studio")
 SRC_STUDIO = os.path.join(HERE, "skin_studio"); SRC_FACE = os.path.join(HERE, "twilek_face_tool")
 TEXCONV_CANDIDATES = [r"E:/Modlists/JOJ/mods/VRAMr/VRAMr/tools/texconv.exe"]
@@ -41,7 +49,9 @@ def data_files(app):
     """data/: only what the Twi'lek Race 2.0 install does not have. The lekku meshes, the lekku color + normal maps and the installed heads are read from the install
     (the Studio is installed with the mod, <mod>/tools/Twilek Skin Studio)."""
     d = os.path.join(app, "data"); os.makedirs(d, exist_ok=True)
-    shutil.copyfile(os.path.join(ROOT, "_CONVERTED_BACKUP", "meshes", "Twilek", "Twi'lekFHead.nif"), os.path.join(d, "Twi'lekFHead.nif"))   # the head BEFORE the ear reshape (the Studio reshapes it)
+    head = os.path.join(ASSETS, "data", "Twi'lekFHead.nif") if ASSETS else os.path.join(ROOT, "_CONVERTED_BACKUP", "meshes", "Twilek", "Twi'lekFHead.nif")
+    if not os.path.exists(head): raise SystemExit("the original Twi'lek head is missing: %s (use --assets <released Studio folder>)" % head)
+    shutil.copyfile(head, os.path.join(d, "Twi'lekFHead.nif"))                                   # the head BEFORE the ear reshape (the Studio reshapes it)
     sys.path.insert(0, SRC_FACE); import lekku_uv as LU
     for sex in ("female", "male"): shutil.copyfile(LU.plan_path(sex), os.path.join(d, os.path.basename(LU.plan_path(sex))))   # the lekku layout (lekku_uv): pieces for the detail synthesis
     fb = os.path.join(HERE, "data", "studio_fallback")                                      # the references for an install without skin textures (tools/studio_fallback.py)
@@ -49,8 +59,9 @@ def data_files(app):
     shutil.copytree(fb, os.path.join(d, "fallback"), dirs_exist_ok=True)
     print("data: original head + %s + fallback references" % ", ".join(os.path.basename(LU.plan_path(s)) for s in ("female", "male")))
     bin_ = os.path.join(app, "bin"); os.makedirs(bin_, exist_ok=True)
-    tc = next((p for p in TEXCONV_CANDIDATES if os.path.exists(p)), None)
-    if not tc: raise SystemExit("texconv.exe not found in: %s" % TEXCONV_CANDIDATES)
+    cands = [TEXCONV, os.environ.get("TEXCONV"), os.path.join(ASSETS, "bin", "texconv.exe") if ASSETS else None, shutil.which("texconv.exe")] + TEXCONV_CANDIDATES
+    tc = next((p for p in cands if p and os.path.exists(p)), None)
+    if not tc: raise SystemExit("texconv.exe not found: give --texconv <path>, set TEXCONV, or put it on the PATH (DirectXTex releases: https://github.com/microsoft/DirectXTex/releases)")
     shutil.copyfile(tc, os.path.join(bin_, "texconv.exe"))
     open(os.path.join(bin_, "texconv - LICENSE.txt"), "w", encoding="utf8").write(
         "texconv.exe is part of Microsoft DirectXTex (https://github.com/microsoft/DirectXTex), released under the MIT licence:\n"
@@ -61,12 +72,18 @@ def data_files(app):
 
 def layers_and_readme(app):
     sys.path.insert(0, HERE)
-    import make_skin_kit as K, studio_readme
+    import studio_readme
     import tempfile
     res = os.path.join(app, "resources"); os.makedirs(res, exist_ok=True)
-    w = tempfile.mkdtemp(prefix="studio_layers_")
-    try: K.layers(res, w)
-    finally: shutil.rmtree(w, ignore_errors=True)
+    if ASSETS:                                                                                   # the layers of a released Studio (made from project files the repository does not carry)
+        src = os.path.join(ASSETS, "resources", "layers")
+        if not os.path.isdir(src): raise SystemExit("no resources/layers in %s" % ASSETS)
+        shutil.copytree(src, os.path.join(res, "layers"), dirs_exist_ok=True)
+    else:
+        import make_skin_kit as K
+        w = tempfile.mkdtemp(prefix="studio_layers_")
+        try: K.layers(res, w)
+        finally: shutil.rmtree(w, ignore_errors=True)
     os.makedirs(os.path.join(app, "work"), exist_ok=True)
     open(os.path.join(app, "README - Twilek Skin Studio.txt"), "w", encoding="utf8").write(studio_readme.TEXT)
 
@@ -86,6 +103,12 @@ def licence_and_source(app):
 
 
 def main():
+    global ASSETS, TEXCONV
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--assets", help="an extracted released Studio folder (tools/Twilek Skin Studio): the original head, the layers and texconv")
+    ap.add_argument("--texconv", help="texconv.exe to bundle (default: TEXCONV, the --assets folder, the PATH)")
+    a = ap.parse_args(); ASSETS = os.path.abspath(a.assets) if a.assets else None; TEXCONV = a.texconv
+    if ASSETS and os.path.normcase(ASSETS) == os.path.normcase(APPDIR): raise SystemExit("--assets must not be the build output folder (%s): extract the release elsewhere" % APPDIR)
     if not os.path.exists(VENV_PY): raise SystemExit("build environment missing: " + VENV_PY)
     built = build_exe()
     if os.path.exists(APPDIR): shutil.rmtree(APPDIR)
