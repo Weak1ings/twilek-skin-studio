@@ -102,7 +102,7 @@ class Transition:
                 a_, b_, c_ = 1 - (i + j) / K, i / K, j / K
                 pts.append(a_ * Q[Th[:, 0]] + b_ * Q[Th[:, 1]] + c_ * Q[Th[:, 2]]); ts.append(np.arange(len(Th)))
         pts, ts = np.vstack(pts), np.concatenate(ts)
-        _, si = cKDTree(pts).query(pos, workers=-1); tt = ts[si]                                       # millions of texels at 4096: all cores
+        htree = cKDTree(pts); _, si = htree.query(pos, workers=-1); tt = ts[si]                                       # millions of texels at 4096: all cores
         A, B, C = Q[Th[tt, 0]], Q[Th[tt, 1]], Q[Th[tt, 2]]
         v0, v1, v2 = B - A, C - A, pos - A
         d00, d01, d11 = (v0 * v0).sum(1), (v0 * v1).sum(1), (v1 * v1).sum(1); d20, d21 = (v2 * v0).sum(1), (v2 * v1).sum(1)
@@ -116,7 +116,9 @@ class Transition:
         samp = lambda im: np.stack([map_coordinates(im[..., k], coords, order=1, mode="nearest") for k in range(3)], -1)
         self.target = samp(self.head_low); self.detail = samp(self.head) - samp(self.head_mid)
         self.pos = pos; self._smooth = {}
+        self._geo = (X, T, tri, b, Q, Th, htree, ts); self._seam_cache = None                      # for the regional recoloring (seam distance, lazily)
 
+    EDGE_SMOOTH, EDGE_LEN = 1.5, 8.0                                                            # head colour blur at the open edge (model units) and the arc over which it grows to `smooth`
     GUTTER = 8                                                                                  # texels (at 1024) around every UV island that get the island's edge colour
 
     def _gutter(self):
@@ -147,6 +149,82 @@ class Transition:
         out = np.empty_like(self.target)
         for k in range(3): out[:, k] = gf(np.bincount(lin, self.target[:, k], minlength=n).astype(np.float32).reshape(dims), sig).ravel()[lin] / np.maximum(cnt, 1e-6)
         self._smooth[key] = out; return out
+
+    # ---------------------------------------------------------------------------------------- regional recoloring
+    def _blur3d(self, vals, w, radius, idx=None):
+        """weighted average of per-texel values (n, k) over the 3D surface (Gaussian, radius in model units) at the texels idx (default all) -> (avg (m, k), weight
+        density (m,)); a voxel-grid filter like smoothed_target (UV islands do not matter, the lekku surface does)"""
+        from scipy.ndimage import gaussian_filter as gf
+        P = self.pos if idx is None else self.pos[idx]; vals = np.asarray(vals, np.float32); w = np.asarray(w, np.float32)
+        cell = max(0.4, radius / 3.0); mn = P.min(0)
+        while True:
+            dims = np.floor((P.max(0) - mn) / cell).astype(int) + 3
+            if int(dims.prod()) < 40_000_000: break
+            cell *= 1.5
+        lin = np.ravel_multi_index((np.floor((P - mn) / cell).astype(int) + 1).T, dims); n = int(dims.prod()); sig = max(0.5, radius / 2.0 / cell)
+        den = gf(np.bincount(lin, w, minlength=n).astype(np.float32).reshape(dims), sig).ravel()[lin]
+        out = np.stack([gf(np.bincount(lin, w * vals[:, k], minlength=n).astype(np.float32).reshape(dims), sig).ravel()[lin] for k in range(vals.shape[1])], -1)
+        return out / np.maximum(den, 1e-6)[:, None], den
+
+    def _blur3d_at(self, vals, near, w, radius=None):
+        """_blur3d over the texels `near` (vals given for all texels or only for `near`)"""
+        v = np.asarray(vals, np.float32); v = v[near] if len(v) != len(near) else v
+        return self._blur3d(v, w, self.REG_BLUR if radius is None else radius, near)
+
+    def _seam(self):
+        """per texel: (distance along the lekku surface from the line where the lekku crosses the head skin - the visible seam, not the open edge, which is tucked
+        under the skin; signed gap to the head skin: > 0 visible above it)"""
+        if self._seam_cache is not None: return self._seam_cache
+        X, T, tri, b, Q, Th, htree, ts = self._geo
+        A_, B_, C_ = Q[Th[:, 0]], Q[Th[:, 1]], Q[Th[:, 2]]; fn = np.cross(B_ - A_, C_ - A_); fn /= np.maximum(np.linalg.norm(fn, axis=1, keepdims=True), 1e-12)
+        if (((A_ + B_ + C_) / 3 - Q.mean(0)) * fn).sum(1).mean() < 0: fn = -fn                      # outward
+        _, si = htree.query(X, workers=-1); tt = ts[si]; A, B, C = Q[Th[tt, 0]], Q[Th[tt, 1]], Q[Th[tt, 2]]
+        v0, v1, v2 = B - A, C - A, X - A; d00, d01, d11 = (v0 * v0).sum(1), (v0 * v1).sum(1), (v1 * v1).sum(1); d20, d21 = (v2 * v0).sum(1), (v2 * v1).sum(1)
+        den = np.maximum(d00 * d11 - d01 * d01, 1e-12); bv = (d11 * d20 - d01 * d21) / den; bw = (d00 * d21 - d01 * d20) / den
+        bb = np.clip(np.stack([1 - bv - bw, bv, bw], -1), 0, 1); bb /= np.maximum(bb.sum(1, keepdims=True), 1e-9)
+        cp = bb[:, :1] * A + bb[:, 1:2] * B + bb[:, 2:] * C; gap_v = ((X - cp) * fn[tt]).sum(1)
+        g = _weld(X); ng = g.max() + 1; cnt = np.bincount(g, minlength=ng).astype(float); gg = np.bincount(g, gap_v, ng) / cnt; cen = np.zeros((ng, 3))
+        for k in range(3): cen[:, k] = np.bincount(g, X[:, k], ng) / cnt
+        E = np.unique(np.sort(np.vstack([g[T][:, [0, 1]], g[T][:, [1, 2]], g[T][:, [2, 0]]]), axis=1), axis=0); E = E[E[:, 0] != E[:, 1]]
+        L = np.linalg.norm(cen[E[:, 0]] - cen[E[:, 1]], axis=1); ga, gb = gg[E[:, 0]], gg[E[:, 1]]; cr = ga * gb < 0
+        t = np.where(cr, ga / np.where(cr, ga - gb, 1.0), 0.0); src = np.full(ng, np.inf)              # the crossing point of every crossing edge; virtual source node ng
+        np.minimum.at(src, E[cr, 0], t[cr] * L[cr]); np.minimum.at(src, E[cr, 1], (1 - t[cr]) * L[cr]); sv = np.where(np.isfinite(src))[0]
+        if not len(sv):
+            self._seam_cache = (np.full(len(self.flat), 1e9), np.ones(len(self.flat))); return self._seam_cache
+        I = np.r_[E[:, 0], E[:, 1], np.full(len(sv), ng)]; J = np.r_[E[:, 1], E[:, 0], sv]; Wt = np.r_[L, L, np.maximum(src[sv], 1e-6)]
+        G = coo_matrix((Wt, (I, J)), shape=(ng + 1, ng + 1)).tocsr(); dist = dijkstra(G, directed=True, indices=ng)[:ng]
+        sd = (dist[g][T[tri]] * b).sum(1); gp = (gg[g][T[tri]] * b).sum(1)
+        self._seam_cache = (sd, gp); return self._seam_cache
+
+    REG_MEASURE, REG_BLUR = 2.5, 1.5                                                            # units: lekku texels this close to the seam (visible, on the head) are compared; colour blur there
+    REG_LUM, REG_CHROMA = (0.85, 1.18), 1.10                                                    # caps of a region's correction: brightness ratio, hue / saturation ratio per channel
+
+    def regional(self, rgb, strength=1.0, width=6.0, patch=3.0):
+        """the finished lekku colour (S, S, 3) -> same, recoloured region by region along the seam (user, 2026-10-26: 'regional recoloring'): every ~`patch` units of
+        the seam compare the lekku next to it with the head under it (brightness and hue / saturation apart, each capped) and shift the lekku colour there, in full
+        on the seam, fading out over `width` units up the lekku. Smooth along the seam (overlapping Gaussian regions); fine detail is kept (a multiplicative shift)."""
+        out = np.asarray(rgb, np.float32).copy()
+        if strength <= 0 or not len(self.flat) or out.shape[0] != self.size: return out
+        sd, gp = self._seam(); o = out.reshape(-1, 3); cur = o[self.flat]
+        near = np.flatnonzero(sd < width + 2 * patch)
+        if not len(near): return out
+        meas = ((gp[near] > 0) & (sd[near] < self.REG_MEASURE) & (self.hdist[near] < 1.0)).astype(np.float32)
+        Lk, _ = self._blur3d_at(cur, near, meas); Hd, _ = self._blur3d_at(self.target, near, meas)
+        lr = np.log(np.maximum(Hd, 1.0)) - np.log(np.maximum(Lk, 1.0))                             # head / lekku per channel, log
+        F, dens = self._blur3d_at(lr, near, meas, patch)                                              # the regions: overlapping Gaussians along the seam
+        _, dall = self._blur3d_at(np.zeros((len(near), 1)), near, np.ones(len(near), np.float32), patch)
+        cov = np.clip(dens / np.maximum(0.15 * dall, 1e-6), 0, 1)                                       # far from any measured stretch of the seam: no correction
+        lum = np.clip(F.mean(1, keepdims=True), np.log(self.REG_LUM[0]), np.log(self.REG_LUM[1]))
+        chroma = np.clip(F - F.mean(1, keepdims=True), -np.log(self.REG_CHROMA), np.log(self.REG_CHROMA))
+        x = np.clip(np.maximum(sd[near], 0) / max(width, 0.5), 0, 1); wf = np.where(gp[near] > 0, 1 - x * x * (3 - 2 * x), 1.0)   # full on the seam (and under the skin)
+        allv = cur.copy(); allv[near] = cur[near] * np.exp(strength * (wf * cov)[:, None] * (lum + chroma))
+        if getattr(self, "_dup", None) is None:
+            u, inv = np.unique(self.flat, return_inverse=True); self._dup = (u, inv, np.bincount(inv).astype(np.float32))
+        u, inv, c = self._dup                                                                          # texels shared by both lekku: the mean
+        o[u] = np.clip(np.stack([np.bincount(inv, allv[:, k], len(u)) for k in range(3)], -1) / c[:, None], 0, 255)
+        ring, src = self._gutter()
+        if len(ring): o[ring] = o[src]
+        return out
 
     # ---------------------------------------------------------------------------------------- skin grain
     def _grain_patch(self):
@@ -190,12 +268,19 @@ class Transition:
                     m = np.zeros(S * S, np.float32); m[self.flat] = 1.0; m = m.reshape(S, S); self._covblur = ((S, sg), m, np.maximum(F.gauss(m, sg), 1e-3))
                 m, mb = self._covblur[1], self._covblur[2]
                 lb = (F.gauss(out * m[..., None], sg) / mb[..., None]).reshape(-1, 3)[self.flat]
-                r = np.clip(self.smoothed_target(smooth) / np.maximum(lb, 1.0), clip[0], clip[1])
+                tg = self.smoothed_target(smooth)
+                if smooth > self.EDGE_SMOOTH:                                                            # at the edge the lekku lies ON the head: its colour right there, not the 'smooth' average
+                    e = np.clip(self.arc / self.EDGE_LEN, 0.0, 1.0); e = (e * e * (3 - 2 * e))[:, None]       # (that was 5-18 % lighter low on the sides / behind the ear, where the head darkens; 2026-10-26)
+                    tg = self.smoothed_target(self.EDGE_SMOOTH) * (1 - e) + tg * e
+                r = np.clip(tg / np.maximum(lb, 1.0), clip[0], clip[1])
                 cur = cur * (1.0 + (w * strength)[:, None] * (r - 1.0))
             if detail > 0:
                 x = np.clip((self.hdist - self.NEAR0) / (self.NEAR1 - self.NEAR0), 0.0, 1.0); near = 1.0 - x * x * (3 - 2 * x)          # the head's pores only where the lekku lies on the head
                 cur = cur + (w * detail * near)[:, None] * self.detail
-            o[self.flat] = np.clip(cur, 0, 255)
+            if getattr(self, "_dup", None) is None:                                                      # texels shared by both lekku (the strips, mirror pairs since layout v8):
+                u, inv = np.unique(self.flat, return_inverse=True); self._dup = (u, inv, np.bincount(inv).astype(np.float32))   # the mean of their results, not the last one written
+            u, inv, c = self._dup
+            o[u] = np.clip(np.stack([np.bincount(inv, cur[:, k], len(u)) for k in range(3)], -1) / c[:, None], 0, 255)
         ring, src = self._gutter()
         if len(ring):
             o = out.reshape(-1, 3); o[ring] = o[src]

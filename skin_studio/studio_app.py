@@ -416,6 +416,8 @@ class Main(QMainWindow):
             what = ("profile '%s': %d enabled mods" % (ml.profile, len([n for n, _ in ml.mods if n != "overwrite"]))) if ch[0] == M.MO2 else \
                    ("%d mods in the staging folder" % len(ml.mods)) if isinstance(ml, M.VortexSetup) and ml.staging else "the files in the game's Data folder"
             out = ml.output_dir(); tw = ml.twilek_mod(C.PLUGIN)
+            if isinstance(ml, M.PlainSetup):                                                       # no mod manager: the Twi'lek Race 2.0 install itself (as auto_detect)
+                tw = tw or C.MOD; out = ("%s (the Twi'lek textures are replaced in place)" % tw) if tw else None
             self.setup_info.setText("Auto reads %s.%s  Output: %s" % (what, "" if tw else "  Twi'lek Race 2.0 is NOT installed (or not enabled) here.", out or "(none)"))
         except Exception as e: self.setup_info.setText("This load order could not be read: %s" % e)
 

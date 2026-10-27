@@ -17,6 +17,22 @@ is installed in; discover_setups() / read_setup() / open_setup() let the user ch
 import json, os, re, shutil, string
 
 OUTPUT_NAME = "Twilek Skin Studio Output"
+OUTPUT_MARKER = "Twilek Skin Studio Output.txt"                                     # the file of the (empty) output mod 'Twi'lek Skin Studio Output' installed through the mod manager:
+                                                                                    # the folder holding it is the output, whatever the mod manager named it (Vortex: archive name + version)
+
+
+def is_output(name, folder):
+    """the Studio's own output (never a source of head maps / meshes: it holds the Studio's results)"""
+    return name == OUTPUT_NAME or os.path.exists(os.path.join(folder, OUTPUT_MARKER))
+
+
+def output_mod(root, default_name=OUTPUT_NAME):
+    """the installed output mod in a mods / staging folder (by its marker), else <root>/Twilek Skin Studio Output (a new folder)"""
+    try:
+        for e in sorted(os.scandir(root), key=lambda e: e.name.lower()):
+            if e.is_dir() and os.path.exists(os.path.join(e.path, OUTPUT_MARKER)): return e.path
+    except OSError: pass
+    return os.path.join(root, default_name)
 
 FEMALE = "textures/actors/character/female/femalehead"
 MALE = "textures/actors/character/male/malehead"
@@ -83,7 +99,7 @@ class ModList:
         """(mod name, full path) of the winning file for a game-relative path (forward slashes), or None"""
         parts = rel.split("/")
         for n, d in self.mods:
-            if any(k in n.lower() for k in skip): continue
+            if any(k in n.lower() for k in skip) or is_output(n, d): continue
             p = os.path.join(d, *parts)
             if os.path.exists(p): return n, p
         return None
@@ -141,7 +157,7 @@ class ModList:
     def twilek_mod(self, plugin):
         return next((d for n, d in self.mods if n != "overwrite" and os.path.exists(os.path.join(d, plugin))), None)
 
-    def output_dir(self): return os.path.join(self.mods_dir, OUTPUT_NAME)
+    def output_dir(self): return output_mod(self.mods_dir)
     output_note = "enable it BELOW 'Twi'lek Race 2.0' in MO2 so it wins"
 
 
@@ -234,7 +250,7 @@ class VortexSetup(_FolderSetup):
                 if src and any(k in src.lower() for k in skip): p = None                       # a texture optimiser's copy: look for the original below
                 else: return (src or "game Data"), p
         for n, d in self.mods:
-            if n == OUTPUT_NAME or any(k in n.lower() for k in skip): continue
+            if is_output(n, d) or any(k in n.lower() for k in skip): continue
             p = _find_in(d, rel)
             if p: return n, p
         return None
@@ -242,10 +258,16 @@ class VortexSetup(_FolderSetup):
     def twilek_mod(self, plugin):
         src = self.manifest.get(plugin.lower())
         if src and self.staging and os.path.isdir(os.path.join(self.staging, src)): return os.path.join(self.staging, src)
-        return next((d for n, d in self.mods if n != OUTPUT_NAME and os.path.exists(os.path.join(d, plugin))), None)
+        return next((d for n, d in self.mods if not is_output(n, d) and os.path.exists(os.path.join(d, plugin))), None)
 
-    def output_dir(self): return os.path.join(self.staging, OUTPUT_NAME) if self.staging else None
-    output_note = "Vortex lists it as a new mod after a restart (or refresh the Mods page): enable it, let it load AFTER 'Twi'lek Race 2.0', and deploy"
+    def output_dir(self): return output_mod(self.staging) if self.staging else None
+
+    @property
+    def output_note(self):
+        o = self.output_dir()
+        if o and os.path.exists(os.path.join(o, OUTPUT_MARKER)): return "the installed mod '%s': press Deploy in Vortex after building (let it load AFTER 'Twi'lek Race 2.0')" % os.path.basename(o)
+        return ("a new folder in the staging folder: Vortex lists it only after a restart. Easier: install the empty 'Twi'lek Skin Studio Output' mod through Vortex once, "
+                "then the Studio writes into it and Deploy is enough")
 
 
 class PlainSetup(_FolderSetup):
@@ -392,6 +414,26 @@ def keep_originals(files, store, log=print):
         q = os.path.join(store, os.path.basename(p))
         if not os.path.exists(q): shutil.copy2(p, q); log("kept the original %s (the output replaces it in the game folder)" % os.path.basename(p))
         out[k] = q
+    return out
+
+
+def game_head_files(data_dir, sex, cache, log=print):
+    """{diffuse, msn, s, sk} -> ("Skyrim (game BSA)", path) of the game's own head maps, read once from its Skyrim - Textures*.bsa into `cache`. What the game shows
+    when no mod supplies a head map as a loose file (no skin mod: the vanilla skin; 2026-10-24). Bethesda's files: read from the user's game, never shipped."""
+    import bsa_extract as B, glob
+    stem = "%shead" % sex; want = {k: "textures\\actors\\character\\%s\\%s%s.dds" % (sex, stem, suf) for k, suf in (("diffuse", ""), ("msn", "_msn"), ("s", "_s"), ("sk", "_sk"))}
+    d = os.path.join(cache, sex); out = {}
+    for k, rel in want.items():
+        p = os.path.join(d, os.path.basename(rel))
+        if os.path.exists(p): out[k] = ("Skyrim (game BSA)", p)
+    if len(out) == len(want): return out
+    for bsa_path in sorted(glob.glob(os.path.join(data_dir, "Skyrim - Textures*.bsa"))):
+        bsa = B.Bsa(bsa_path); names = {e[0].lower(): e for e in bsa.entries}
+        for k, rel in want.items():
+            if k in out or rel not in names: continue
+            os.makedirs(d, exist_ok=True); p = os.path.join(d, os.path.basename(rel)); open(p, "wb").write(bsa.read(names[rel])); out[k] = ("Skyrim (game BSA)", p)
+            log("read the game's %s from %s (once)" % (os.path.basename(rel), os.path.basename(bsa_path)))
+        if len(out) == len(want): break
     return out
 
 

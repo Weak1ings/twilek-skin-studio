@@ -14,12 +14,17 @@ REQUIREMENTS
   * Skyrim Special Edition / Anniversary Edition. The vanilla head meshes are read once from YOUR "Skyrim - Meshes0.bsa" (they are Bethesda's files and cannot be shipped).
   * Your own skin textures: the head maps of the skin set you use (femalehead.dds + _msn + _s + _sk, and/or malehead.dds + _msn + _s + _sk).
   * Mod Organizer 2, Vortex, or no mod manager: the Auto button reads the head maps that win in the load order shown in the "Load order" bar above it.
+    Head maps that no mod supplies as loose files are read from the game's own archives (Skyrim - Textures*.bsa), as the game does: without a skin mod,
+    the vanilla skin.
     The bar starts with the setup the Studio is installed in and lists every Mod Organizer 2 instance, Vortex staging folder and game folder found on this PC,
     with the Mod Organizer 2 profile below it. Choose another one there, or add one that was not found with "Add…". The line under the bar shows what Auto reads
     and where the output goes.
-      Mod Organizer 2: the profile's mod order (by default the profile selected in MO2); the output becomes a new mod 'Twilek Skin Studio Output'.
-      Vortex: the deployed game files; the output becomes a new mod folder 'Twilek Skin Studio Output' in Vortex's staging folder.
-      No mod manager (the mod copied into the game's Data folder): the output is written straight into Data, replacing the shipped Twi'lek textures (the originals are kept in work/originals).
+      Mod Organizer 2: the profile's mod order (by default the profile selected in MO2); the output goes into the mod 'Twi'lek Skin Studio Output'.
+      Vortex: the deployed game files; the output goes into the mod 'Twi'lek Skin Studio Output' in Vortex's staging folder.
+      No mod manager (the mod copied into the game's Data folder): the output replaces the Twi'lek Race 2.0 textures in place (the originals are kept in work/originals).
+    The output mod: install the separate download 'Twi'lek Skin Studio Output' (an empty mod) once with your mod manager. The Studio finds it by the file
+    'Twilek Skin Studio Output.txt' inside it and writes into it, so the mod manager already knows the mod (Vortex: Deploy is enough). Without it, the Studio
+    creates a new folder 'Twilek Skin Studio Output' itself, which Vortex lists only after a restart.
     Anything else: point the program at the folders by hand.
   * Optional: High Poly Head (the HD head option).
   * Not required: Python, any Python package, texconv (texconv.exe is included in bin/), PyNifly (included).
@@ -49,8 +54,8 @@ HOW TO USE
      The lekku start from the mod's own lekku color (matched to the head installed with the mod) and always get THIS head's skin detail and the mod's fold shading, the same way the mod's
      textures are made: the 3D view shows the lekku as the game will (with the mod's lekku normal map). "detail" and "Skin grain" add more of the head near the hairline / over the lekku.
   3. Build textures: writes <output>/textures/Twilek/ (femalehead*, FemaleLekku, malehead*, MaleLekku ...). In Mod Organizer 2 refresh and enable the output mod BELOW the Twi'lek mod
-     (lower in the list = higher priority) so its textures win. In Vortex restart (or refresh the Mods page), enable 'Twilek Skin Studio Output', let it load AFTER
-     Twi'lek Race 2.0 when Vortex asks about the conflict, and deploy. Without a mod manager the textures are already in place.
+     (lower in the list = higher priority) so its textures win. In Vortex press Deploy (with the 'Twi'lek Skin Studio Output' mod installed; otherwise restart Vortex
+     first and enable the new mod), and let it load AFTER Twi'lek Race 2.0 when Vortex asks about the conflict. Without a mod manager the textures are already in place.
   4. Check the color in the game. Take a screenshot across the hairline, then press "Match by points...": open (or paste) the screenshot, click a SKIN point and the LEKKU point right next to it
      (2-3 pairs along the hairline) and Apply. The colors around each point are averaged (pores and shadows are trimmed) and the lekku color is corrected. Build, screenshot again, repeat once.
      "Use the 3D view" does the same on the preview (a rough match before you go into the game; the game's light, ENB and eye adaptation change the screenshot colors).

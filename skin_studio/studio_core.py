@@ -49,6 +49,17 @@ def find_mod():
 MOD = find_mod()
 
 
+def head_bone_verts(shape, fallback=None):
+    """a head mesh in head-local space = NPC Head bone space, through the shape's own skin-to-bone transform, as the game places it next to the lekku (LS.to_head is the
+    lekku's). Both male heads are turned 0.6 degrees against their nif frame: 0.1 units at the hairline, as much as the lekku's clearance there (2026-10-25)."""
+    V = np.array(shape.verts, float)
+    try:
+        x = shape.get_shape_skin_to_bone("NPC Head [Head]")
+        return V @ np.array(x.rotation, float).T * float(x.scale) + np.array(list(x.translation), float)
+    except Exception:
+        return V if fallback is None else V + fallback
+
+
 def mod_assets(mod):
     """the reference files inside a Twi'lek Race 2.0 install"""
     m = mod or ""; tw = lambda *p: os.path.join(m, "textures", "Twilek", *p); me = lambda *p: os.path.join(m, "meshes", "Twilek", *p)
@@ -80,9 +91,9 @@ def default_cfg():
             "male_head_hd_nif": os.path.join(ROOT, "Reference Assets", "HD High Poly Head", "01 Loose", "meshes", "KL", "High Poly Head", "malehead.nif"),
         }, **mod_assets(MOD)),
         "female": {"enabled": True, "head_dir": "", "files": {}, "sources": {}, "shell": "BackLong", "ear_manual": False, "ear_mask_path": "", "ear_manual_mode": "replace", "hd": False, "ear_detect": True, "ear_inpaint": 10.0, "clean_s_sk": True,
-                  "transition": 0.0, "transition_reach": 10.0, "transition_smooth": 6.0, "transition_detail": 0.0, "lekku_grain": 0.0, "blend": True, "blend_radius": 3.0, "blend_strength": 0.9, "gain_mult": [1.0, 1.0, 1.0], "saturation": 1.0, "brightness": 1.0},
+                  "transition": 0.0, "transition_reach": 10.0, "transition_smooth": 6.0, "transition_detail": 0.0, "lekku_grain": 0.0, "regional": 0.0, "regional_width": 6.0, "blend": True, "blend_radius": 3.0, "blend_strength": 0.9, "gain_mult": [1.0, 1.0, 1.0], "saturation": 1.0, "brightness": 1.0},
         "male": {"enabled": True, "head_dir": "", "files": {}, "sources": {}, "hd": False, "shell": "MaleBackRegular",
-                 "transition": 0.0, "transition_reach": 10.0, "transition_smooth": 6.0, "transition_detail": 0.0, "lekku_grain": 0.0, "blend": True, "blend_radius": 3.0, "blend_strength": 0.9, "gain_mult": [1.0, 1.0, 1.0], "saturation": 1.0, "brightness": 1.0},
+                 "transition": 0.0, "transition_reach": 10.0, "transition_smooth": 6.0, "transition_detail": 0.0, "lekku_grain": 0.0, "regional": 0.0, "regional_width": 6.0, "blend": True, "blend_radius": 3.0, "blend_strength": 0.9, "gain_mult": [1.0, 1.0, 1.0], "saturation": 1.0, "brightness": 1.0},
     }
 
 
@@ -170,8 +181,13 @@ def auto_detect(cfg, cache_dir, log=print, start=None):
     else: chosen = None; ml = M.find_setup(start or APP)
     if not ml: return ["No Mod Organizer 2 instance, Vortex staging folder or game Data folder found above " + (start or APP) + " - choose one in the Load order bar (Add…), or choose the folders by hand."]
     rep.append("%s: %s" % (ml.kind, ml.where))
+    gd = ml.data_dir()
     for sex in ("female", "male"):
         found = ml.head_files(sex); c = cfg[sex]
+        if gd and len(found) < 4:                                                                # maps no mod supplies loose: the game's own, from its BSAs (as in game; 2026-10-24)
+            try:
+                for k, v in M.game_head_files(gd, sex, os.path.join(cache_dir, "game_skin"), log=log).items(): found.setdefault(k, v)
+            except Exception as e: rep.append("%s head: the game's own head maps could not be read (%s)" % (sex, e))
         if not found.get("diffuse") or not found.get("msn"):
             rep.append("%s head: no skin set in the game provides %shead.dds + _msn.dds" % (sex, sex)); c["enabled"] = False; continue
         c["files"] = {k: v[1] for k, v in found.items()}; c["sources"] = {k: v[0] for k, v in found.items()}; c["head_dir"] = os.path.dirname(found["diffuse"][1]); c["enabled"] = True
@@ -182,7 +198,11 @@ def auto_detect(cfg, cache_dir, log=print, start=None):
     a = cfg["assets"]
     mod = ml.twilek_mod(PLUGIN) if isinstance(ml, M.VortexSetup) or chosen else (MOD or ml.twilek_mod(PLUGIN))     # Vortex: the staging copy (a deployed Studio output may replace the textures in Data)
     if mod:                                                                                   # the lekku meshes / textures of the Twi'lek mod ITSELF (not of the Studio's output mod, which overrides them in game)
-        a.update(mod_assets(mod)); rep.append("Twi'lek Race 2.0: %s (lekku meshes, lekku color + normal maps, the installed heads)" % mod)
+        a.update(mod_assets(mod))
+        for k, rel in (("male_shell_dir", "meshes/Twilek/Male/MaleBackRegular.nif"), ("female_shell_dir", "meshes/Twilek/Styles/BackLong.nif")):   # the lekku meshes that win (a patch / test mod below Twi'lek Race 2.0)
+            w = ml.find(rel)
+            if w and os.path.normcase(os.path.dirname(w[1])) != os.path.normcase(a[k]): a[k] = os.path.dirname(w[1]); rep.append("lekku meshes (%s): from %s" % (k.split("_")[0], w[0]))
+        rep.append("Twi'lek Race 2.0: %s (lekku meshes, lekku color + normal maps, the installed heads)" % mod)
         if isinstance(ml, M.PlainSetup):                                                      # the output overwrites these in the game folder: work from copies kept before the first build
             keys = ("female_lekku", "male_lekku", "female_lekku_n", "male_lekku_n", "female_head_ref", "male_head_ref")
             a.update(M.keep_originals({k: a[k] for k in keys}, os.path.join(WORK, "originals"), log=log)); rep.append("reference textures: the originals kept in " + os.path.join(WORK, "originals"))
@@ -203,7 +223,11 @@ def auto_detect(cfg, cache_dir, log=print, start=None):
             ref = M.extract_vanilla_heads(dd, cache_dir, log=log); a["vanilla_female_head_nif"] = ref["female"]; a["male_head_nif"] = ref["male"]; rep.append("vanilla head meshes: " + cache_dir)
         else: rep.append("game Data folder not found" + (" (gamePath in ModOrganizer.ini)" if isinstance(ml, M.ModList) else ""))
     except Exception as e: rep.append("vanilla head meshes: %s" % e)
-    if ml.output_dir() and (mod or not isinstance(ml, M.PlainSetup)): cfg["out_dir"] = ml.output_dir(); rep.append("output: %s  (%s)" % (cfg["out_dir"], ml.output_note))   # never into a game folder without the mod
+    if isinstance(ml, M.PlainSetup):                                                          # no mod manager: replace the Twi'lek Race 2.0 textures in place (user, 2026-10-26) - wherever that
+        cfg["out_dir"] = mod or ""                                                            # install is; never a folder left over from another setup (a Vortex staging folder kept the output)
+        rep.append("output: %s" % ("%s  (the Twi'lek Race 2.0 textures are replaced in place; the originals are kept in %s)" % (mod, os.path.join(WORK, "originals")) if mod else
+                   "none - Twi'lek Race 2.0 was not found in this game folder (choose the output folder by hand)"))
+    elif ml.output_dir(): cfg["out_dir"] = ml.output_dir(); rep.append("output: %s  (%s)" % (cfg["out_dir"], ml.output_note))
     return rep
 
 
@@ -359,10 +383,10 @@ class Session:
                 files = self.head_files("male")
                 if not files["diffuse"]: raise ValueError("male head folder has no malehead.dds")
                 if not files["msn"]: raise ValueError("male head folder has no malehead_msn.dds")
-                if c.get("hd"):                                                  # High Poly Head male head: same UV layout, world frame -> head-local
-                    h = self.NifFile(a["male_head_hd_nif"]).shapes[0]; Q = np.array(h.verts, float) - HEAD_TR; log("male head mesh: High Poly Head (%d vertices)" % len(Q))
+                if c.get("hd"):                                                  # High Poly Head male head: same UV layout
+                    h = self.NifFile(a["male_head_hd_nif"]).shapes[0]; Q = head_bone_verts(h, -HEAD_TR); log("male head mesh: High Poly Head (%d vertices)" % len(Q))
                 else:
-                    h = self.NifFile(a["male_head_nif"]).shapes[0]; Q = np.array(h.verts, float)
+                    h = self.NifFile(a["male_head_nif"]).shapes[0]; Q = head_bone_verts(h)
                 T, UV = np.array(h.tris), np.array(h.uvs, float)
                 dif, msn = read_rgb(files["diffuse"]), read_rgb(files["msn"])
                 log("male head maps: diffuse %dx%d, normal map %dx%d" % (dif.shape[1], dif.shape[0], msn.shape[1], msn.shape[0]))
@@ -448,7 +472,8 @@ class Session:
         if ref not in self._ref_mean: self._ref_mean[ref] = F.face_mean(read_dds(ref))
         return F.face_mean(self.state[sex]["dif"]) / np.maximum(self._ref_mean[ref], 1e-3)
 
-    def colour(self, sex, size=None, gain_mult=None, saturation=None, brightness=None, transition=None, reach=None, detail=None, grain=None, smooth=None, rgba=False):
+    def colour(self, sex, size=None, gain_mult=None, saturation=None, brightness=None, transition=None, reach=None, detail=None, grain=None, smooth=None, rgba=False,
+               regional=None, regional_width=None):
         """-> (lekku color uint8 RGB (RGBA with rgba=True: transparent outside the pieces), final gain, auto gain); size None = the mod's texture size"""
         c = self.cfg[sex]; size = size or self.FULL
         auto = self.auto_gain(sex); g = auto * np.array(c["gain_mult"] if gain_mult is None else gain_mult, float)
@@ -462,10 +487,17 @@ class Session:
                 self.log("transition skipped: %s" % e)
         import lekku_color as LC
         res = LC.compose(np.clip(out, 0, 255) / 255.0, self.detail_layer(sex, size))                  # + this head's skin detail and the folds: what the game shows
+        rg = c.get("regional", 0.0) if regional is None else regional
+        if rg > 0:                                                                                        # last: the lekku next to the seam recoloured region by region (studio_transition.regional)
+            try:
+                tr = self.transition(sex, size); rgw = c.get("regional_width", 6.0) if regional_width is None else regional_width
+                res[..., :3] = np.clip(np.rint(tr.regional(res[..., :3], rg, rgw)), 0, 255).astype(np.uint8)
+            except Exception as e:
+                self.log("regional recoloring skipped: %s" % e)
         return (res if rgba else np.ascontiguousarray(res[..., :3])), g, auto
 
     # ------------------------------------------------------------------------------- auto match
-    AUTO_ADVANCED = {"transition": 1.0, "transition_reach": 25.0, "transition_smooth": 6.0, "transition_detail": 0.5, "lekku_grain": 0.5}
+    AUTO_ADVANCED = {"transition": 1.0, "transition_reach": 25.0, "transition_smooth": 6.0, "transition_detail": 0.5, "lekku_grain": 0.5}                                        # (regional recoloring: off until it proves itself in game, 2026-10-26)
 
     def auto_match(self, sex, params=None, advanced=False, log=None, iters=5):
         """Match the lekku color to the head by itself - the 'Match by points' of the 3D view, but with the points chosen along the whole hairline:

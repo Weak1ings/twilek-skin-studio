@@ -1,6 +1,6 @@
 """bsa_extract - list / extract files from a Skyrim SE (v105, LZ4 frame) .bsa without any extra package.
    python bsa_extract.py <bsa> [substring] [--out folder]   (lists matches; extracts them when --out is given)"""
-import os, struct, sys
+import os, struct, sys, mmap
 
 def lz4_block(src, size_hint, out=None):
     """one LZ4 block; `out` is the output so far: frames with LINKED blocks (block independence flag clear, e.g. the AE Skyrim - Meshes*.bsa) let a block copy from the blocks before it"""
@@ -40,7 +40,7 @@ def lz4_frame(src):
 
 class Bsa:
     def __init__(self, path):
-        self.b = open(path, 'rb').read(); b = self.b
+        self._f = open(path, 'rb'); self.b = mmap.mmap(self._f.fileno(), 0, access=mmap.ACCESS_READ); b = self.b   # mapped: only the parts read are loaded (a texture archive is ~660 MB)
         magic, ver, foff, flags, nfold, nfile, tfold, tfile, ftype = struct.unpack_from('<4sIIIIIIIH', b, 0)
         self.ver, self.flags = ver, flags; rec = 24 if ver == 105 else 16; folders = []
         for k in range(nfold):
