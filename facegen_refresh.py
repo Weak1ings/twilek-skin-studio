@@ -160,7 +160,13 @@ def refresh(nif, edid, mesh, log=print):
     tmp = nif + ".refresh.nif"; dst = NifFile(); dst.initialize("SKYRIMSE", tmp, root_type=src.root.blockname, root_name=src.rootName); dst.root.flags = src.root.flags
     drop = {b for b in set(old.bone_names) - {b for s in src.shapes if s is not old for b in s.bone_names}   # bones only the old lekku used (a RaceMenu export: FSMP's renamed physics bones); the new lekku brings its own
             if not b.startswith("NPC ")}                         # skeleton bones stay as the head has them (identity rotation): recreated from the lekku mesh they got its bind rotation -> Oola's brown face, 2026-10-21
-    made = _copy_nodes(src, dst, drop)
+    new_b = {b for b, vw in lk.bone_weights.items() if vw}; drop -= new_b                        # bones the NEW lekku uses too (its physics chain, same names) stay as the head has them: dropped and
+    made = _copy_nodes(src, dst, drop)                                                           # recreated they came out flat under the root -> Vayne's brown face, 2026-10-26
+    def chain(b):                                                                               # a bone the head does not have yet: under its parent as in the mesh (parents first)
+        if b in made or b not in h.nodes: return made.get(b, dst.root)
+        par = h.nodes[b].parent; up = dst.root if par is None or par.id == h.root.id else chain(par.name)
+        made[b] = dst.add_node(b, _bone_xf(b, h), parent=up); return made[b]
+    for b in sorted(new_b): chain(b)
     for sh in src.shapes:
         rep = sh is old or sh.name == old.name; gs, gn = (lk, h) if rep else (sh, src)
         verts = [tuple(map(float, v)) for v in gs.verts]; tris = [tuple(int(i) for i in t) for t in gs.tris]; uvs = [tuple(map(float, u)) for u in gs.uvs]
@@ -186,7 +192,7 @@ def refresh(nif, edid, mesh, log=print):
             new.has_alpha_property = True; a = new.alpha_property; a.properties.flags = sh.alpha_property.properties.flags; a.properties.threshold = sh.alpha_property.properties.threshold; new.save_alpha_property()
         new.skin(); new.transform = gs.transform; new.set_global_to_skin(gs.global_to_skin)
         bones = [b for b, vw in gs.bone_weights.items() if vw]
-        for b in bones: new.add_bone(b, _bone_xf(b, gn) if rep and b not in made else (gn.nodes[b].transform if b in gn.nodes else None))
+        for b in bones: new.add_bone(b, made[b].transform if b in made else (_bone_xf(b, gn) if rep else (gn.nodes[b].transform if b in gn.nodes else None)))
         for b in bones: new.set_skin_to_bone_xform(b, gs.get_shape_skin_to_bone(b))
         for b in bones: new.setShapeWeights(b, gs.bone_weights[b])
         if gs.partitions: new.set_partitions(gs.partitions, gs.partition_tris)
@@ -199,6 +205,9 @@ def refresh(nif, edid, mesh, log=print):
     dst.save()
     if bare: from nif_strip import strip_shaders; strip_shaders(tmp, names=bare); NifFile(tmp).save()      # re-saved: nifly deletes the unhooked shader blocks
     _same_parents(src, tmp, {old.name: edid}, made, [b for b, vw in lk.bone_weights.items() if vw])
+    outn = NifFile(tmp).nodes; pn = lambda nd, f: None if nd.parent is None or nd.parent.id == f.root.id else nd.parent.name
+    flat = [b for b in new_b if b in h.nodes and b in outn and pn(outn[b], NifFile(tmp)) != pn(h.nodes[b], h) and pn(h.nodes[b], h) in outn]
+    if flat: os.remove(tmp); raise SystemExit("facegen_refresh: %s: bones not under their parent as in the mesh: %s" % (os.path.basename(nif), sorted(flat)[:6]))
     chk = {s.name: (len(s.verts), len(s.tris), s.properties.shaderPropertyID != NODEID_NONE) for s in NifFile(tmp).shapes}
     for sh in src.shapes:
         nm = edid if sh.name == old.name else sh.name; g = lk if sh.name == old.name else sh

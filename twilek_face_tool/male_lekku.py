@@ -52,11 +52,19 @@ def load_male_inputs(thick_head_lift=0.12):
     return m
 
 
+def bone_surface(NifFile, path, n=3):
+    """a head NIF as a Surface in head-local space = NPC Head bone space, through the shape's own skin-to-bone transform (as the game places it; the High Poly Head is rotated
+    0.6 degrees against its nif frame: 0.12 units at the scalp, more than the clearances of the lekku edge)"""
+    h = NifFile(path).shapes[0]; x = h.get_shape_skin_to_bone("NPC Head [Head]")
+    V = np.array(h.verts, float) @ np.array(x.rotation, float).T * float(x.scale) + np.array(list(x.translation), float); T = np.array(h.tris)
+    S = LS.Surface(V, T, n=n); g, _ = S.gap(np.array([[0.0, 1.0, 4.0]]))
+    return S if g[0] <= 0 else LS.Surface(V, T, flip=True, n=n)
+
+
 def hd_surfaces(NifFile):
     """the High Poly Head male head as a Surface in head-local space (empty list when the reference is missing)"""
     if not os.path.exists(MALE_HEAD_HD): return []
-    h = NifFile(MALE_HEAD_HD).shapes[0]; V = np.array(h.verts, float) - LP.HEAD_TR; T = np.array(h.tris); S = LS.Surface(V, T, n=3); g, _ = S.gap(np.array([[0.0, 1.0, 4.0]]))
-    return [S if g[0] <= 0 else LS.Surface(V, T, flip=True, n=3)]
+    return [bone_surface(NifFile, MALE_HEAD_HD)]
 
 
 def tuck_border(X, T, surfs, lift=0.12, tuck=0.25, width=2.4):
