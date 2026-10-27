@@ -61,12 +61,13 @@ def rasterise(T, UVn, UVo, size):
     return out
 
 
-MAP_VERSION = "v7"                                                                  # lekku_uv layout version the maps belong to
+MAP_VERSION = "v8"                                                                  # lekku_uv layout version the maps belong to
 _COVER = {}
 
 
 def get_map(sex, size=2048):
-    path = os.path.join(DATA, "lekku_map_%s_%s_%d.npz" % (MAP_VERSION, sex, size))
+    import lekku_uv as LU
+    path = os.path.join(DATA, "lekku_map_%s%s_%s_%d.npz" % (MAP_VERSION, "u" if LU.A_UNSHARE.get(sex) else "", sex, size))   # (v9 test: the male layout has the own hairline band)
     if os.path.exists(path):
         z = np.load(path); _COVER[(sex, size)] = z["covered"]; return z["m"].astype(np.float32)
     from scipy.ndimage import distance_transform_edt

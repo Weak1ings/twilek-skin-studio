@@ -18,6 +18,9 @@ Version 3:
 Version 7 (2026-10-16, the user: the lekku looked stretched next to the head - ~60 texels / unit vs the head's ~140): BOTH lekku share the strip pieces, and past
 A_REP the lekku mirror back over the texture (texture arc t = 2 A_REP - a; a mirrored stretch is its own island, so its tangents stay right, and the normal map /
 color frames are read mirrored past A_REP, so the mirror line does not show). ~1.5x the density of v6 (female 91, male 80 texels / unit at 4096).
+Version 8 (2026-10-26): the side -1 lekku reads the shared strips mirrored (phi -> 1 - phi): a shared texel is the SAME place on both lekku (mirror images), so the
+Skin Studio's hairline transition can match the head on both sides (v7 shared one lekku's inner side with the other's outer side; the back of the head showed a
+10-18 % lighter lekku edge). Same plan (pieces) as v7; that lekku's strip triangles have the opposite UV handedness (like the cap since v6).
 The islands are separate: build() duplicates the vertices along every island boundary (same position: normals, weights and the male smoothing weld them).
 The plan (piece positions) is computed once and stored in data/lekku_layout_v3.json - the meshes, the normal map (lekku_detail) and the colour conversion
 (lekku_tex) all read it.
@@ -29,6 +32,15 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 import sys as _sys
 DATA = os.path.join(os.path.dirname(os.path.abspath(_sys.executable)), "data") if getattr(_sys, "frozen", False) else os.path.join(HERE, "data")   # the Skin Studio exe ships the plans in its data folder
 PLAN_FILE = os.path.join(DATA, "lekku_layout_v7_%s.json")             # % sex
+PLAN_FILE_V9 = os.path.join(DATA, "lekku_layout_v9_%s.json")          # % sex: with the lekku's own hairline band (A_UNSHARE)
+A_UNSHARE = {"male": 22.0, "female": 22.0}                            # v9 (2026-10-26; male tested in game, female for consistency): from A_START to here each lekku has its OWN strip piece - the
+                                                                      # visible seam lies at texture arc 12-15.6 (the rest of it on the cap, which was never shared) + the 6-unit
+                                                                      # regional width. Shared (v8 mirror pairs) the band could only hold the mean of both sides of the head, whose
+                                                                      # skin texture differs up to ~10 % behind the ears. None = v8 (shared from A_START).
+
+
+def plan_path(sex):
+    return (PLAN_FILE_V9 if A_UNSHARE.get(sex) else PLAN_FILE) % sex
 S_SPLIT = 13.0                       # source arc (from the lekku root) where the strips start - the same ring in every style
 A_START, A_END = 12.0, 131.0         # posed arc range of the lekku (longest style ~128)
 A_REP = 78.0                         # v7: past this posed arc the lekku MIRROR back over the texture (texture arc t = 2 A_REP - a: the tips of the longest styles reuse arc 25+, past the
@@ -223,18 +235,19 @@ def make_plan(UV, T, sa_t, X3, sex):
     a3 = 0.5 * np.linalg.norm(np.cross(X3[T[mc, 1]] - X3[T[mc, 0]], X3[T[mc, 2]] - X3[T[mc, 0]]), axis=1).sum(); dens_old = np.sqrt(auv / a3)   # old UV units per unit
     cap_m, flat_t = _cap_flat(UV, T, sa_t, X3, dens_old); caps, cap_cuts = _cap_components(flat_t)
     G = SIZE // CELL; pc = PAD // CELL
-    best = None
+    best = None; au = A_UNSHARE.get(sex)
     for k in (2, 3, 4):
-        cuts = np.linspace(A_START, A_REP, k + 1)
+        cuts = np.linspace(au or A_START, A_REP, k + 1)
+        if au: cuts = np.r_[A_START, cuts]                                                       # v9: segment 0 = the hairline band, one piece per lekku
         def attempt(D):
             masks, meta = [], []
-            for side in (0,):                                                                # v7: both lekku share the strips
-                for j in range(k):
+            for j in range(len(cuts) - 1):                                                       # v7: both lekku share the strips (v9: not segment 0)
+                for own in ((1, -1) if au and j == 0 else (0,)):
                     a0, a1 = cuts[j], cuts[j + 1]; w, h = strip_dims(a0, a1, D, sex)
                     rows = int(np.ceil(h / CELL)); aa = a0 - CUT_MARGIN + (np.arange(rows) + 0.5) * CELL / D
                     half = Wrow(aa, sex) * D / 2 + CELL; xs = (np.arange(int(np.ceil(w / CELL))) + 0.5) * CELL
                     M = np.abs(xs[None, :] - w / 2) <= half[:, None]
-                    masks.append(_dilate(M, pc)); meta.append(dict(kind="strip", sex=sex, side=side, seg=j, a0=float(a0), a1=float(a1), w=w, h=h))
+                    masks.append(_dilate(M, pc)); meta.append(dict(kind="strip", sex=sex, side=0, lekku=own, seg=j, a0=float(a0), a1=float(a1), w=w, h=h))
             s = D                                                                              # the flattened cap is in game units
             for ci, (tri, bb) in enumerate(caps):
                 P2 = ((flat_t[tri] - np.array(bb[:2])) * s).reshape(-1, 2); w, h = (bb[2] - bb[0]) * s, (bb[3] - bb[1]) * s
@@ -249,7 +262,7 @@ def make_plan(UV, T, sa_t, X3, sex):
             if r is None: hi = mid
             else: lo, got = mid, r
         if got is not None and (best is None or lo > best["D"]): best = dict(D=lo, k=k, cuts=cuts.tolist(), pieces=got)
-    best.update(version=7, a_rep=A_REP, sex=sex, size=SIZE, dens_old=float(dens_old), caps=[list(bb) for _, bb in caps], cap_cuts=cap_cuts,
+    best.update(version=9 if au else 7, a_unshare=au, a_rep=A_REP, sex=sex, size=SIZE, dens_old=float(dens_old), caps=[list(bb) for _, bb in caps], cap_cuts=cap_cuts,
                 cap_tris=[np.round(flat_t[tri], 5).tolist() for tri, _ in caps],                         # the cap slabs' triangles (flat, game units): their footprints, for the textures
                 cap_map=dict(old=np.round(UV[T[cap_m]], 6).tolist(), flat=np.round(flat_t, 5).tolist(),       # source cap triangles: original-layout UV,
                              x3=np.round(X3[T[cap_m]], 5).tolist()))                                    # flat cap coordinates, 3D corners (per triangle)
@@ -283,7 +296,7 @@ _PLAN = {}
 def plan(sex):
     """the stored plan of a sex (data/lekku_layout_v6_<sex>.json); made from that sex's source shell when missing"""
     if sex not in _PLAN:
-        path = PLAN_FILE % sex
+        path = plan_path(sex)
         if not os.path.exists(path):
             import lekku_pose as LP
             if sex == "male":
@@ -466,7 +479,9 @@ def build(layout, Xm, T, uv_old, kv, sidev, Pn, Y=None):
             mem = seam[g[seam] == grp]; o = mem[np.argsort(pold[mem])]
             fi += [o[0]] + list(o[1:]); fv += [0.0] + [1.0] * (len(o) - 1)
         if len(fi) < 4: continue
-        fi = np.array(fi); h = harmonic(Xg, Ts, fi, np.array(fv)); ok = ~np.isnan(h); phi[ok] = h[ok]
+        fi = np.array(fi); h = harmonic(Xg, Ts, fi, np.array(fv)); ok = ~np.isnan(h); phi[ok] = h[ok] if side == 1 else 1.0 - h[ok]   # v8: the side -1 lekku reads the shared strips
+                                                                                      # MIRRORED, so a shared texel is a mirror pair (same place on both lekku; v7 paired one lekku's
+                                                                                      # inner side with the other's outer side: the hairline colour could not match on both, 2026-10-26)
         Fc = lambda sa_: np.interp(sa_, layout.s0[side], _arcs(np.asarray(Pn[side], float)))           # posed arc of the centre line at a source arc (monotone)
         ring = np.intersect1d(vs, np.unique(T[np.abs(isl) >= CAP0].ravel())); ring = np.setdiff1d(ring, fi)   # the strip's border with the scalp cap
         sa_seam = _smooth_along(Xm, g, fi, np.maximum(sarc[fi], S_SPLIT))                              # the projection's source arc jitters along the seam (zigzag wrinkles, 2026-10-16)
@@ -479,6 +494,7 @@ def build(layout, Xm, T, uv_old, kv, sidev, Pn, Y=None):
     for p in pieces:
         if p["kind"] != "strip": continue
         m = strip & (segv == p["seg"])                                                                     # both lekku, straight and mirrored parts
+        if p.get("lekku"): m &= np.sign(lab) == p["lekku"]                                                 # v9: that lekku's own hairline piece
         if not m.any(): continue
         tv = np.clip(tex_arc(parc[src[m]], mirv[m]), p["a0"] - CUT_MARGIN + 0.05, p["a1"] + CUT_MARGIN - 0.05)   # no corner outside its piece (long triangles)
         lx, ly = strip_local(p, np.clip(phi[src[m]], 0, 1), tv, D); x, y = to_tex(p, lx, ly); UV[m] = np.stack([x, y], 1) / SIZE

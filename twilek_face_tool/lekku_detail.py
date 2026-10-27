@@ -116,7 +116,27 @@ def strip_frame(D, rng, sex):
     yy = np.broadcast_to(np.arange(rows, dtype=np.float32)[:, None], x0.shape)
     n0 = map_coordinates(N, [yy, x0 - Xc + off], order=1, mode="nearest"); n1 = map_coordinates(N, [yy, x0 - P[:, None] - Xc + off], order=1, mode="nearest")
     h += MICRO * ((1 - t) * n0 + t * n1) / np.sqrt((1 - t) ** 2 + t ** 2)
+    _root_creases(h, D, rng, A0, Xc, a, P)
     return h, A0, Xc
+
+
+def _root_creases(h, D, rng, A0, Xc, a, P):
+    """the scalp cap's faint creases (cap_frame) on the strip root too, fading out as the rings fade in (ROOT_FADE): the cap / strip border near the scalp is a
+    jagged line of whole triangles, and with creases on the cap side only the strip side showed as a smooth, lighter patch under light (user, 2026-10-26).
+    Same density, size and depth as cap_frame; drawn at their place and one turn either side (the frame repeats around)."""
+    w = 1.0 - _smooth((a - ROOT_FADE[0]) / (ROOT_FADE[1] - ROOT_FADE[0])); rows = int(np.searchsorted(-w, -1e-4, side="left")) + 1
+    rows = min(max(rows, 0), h.shape[0])
+    if rows <= 0: return
+    Pm = float(P[:rows].max()); hc = np.zeros((rows, h.shape[1]), np.float32); H, W = hc.shape
+    for _ in range(int(rows * Pm / (0.3 * D) ** 2)):
+        L = rng.uniform(0.15, 0.6) * D; an = rng.uniform(0, np.pi); y0 = rng.uniform(0, H); x0 = Xc + rng.uniform(-0.5, 0.5) * float(P[min(int(y0), H - 1)])
+        sg = max(rng.uniform(0.035, 0.05) * D, 1.5); d = rng.uniform(0.0015, 0.004); R = int(L / 2 + 3 * sg) + 1
+        for xs in (x0, x0 - float(P[min(int(y0), H - 1)]), x0 + float(P[min(int(y0), H - 1)])):
+            xi, yi = int(xs), int(y0); ylo, yhi, xlo, xhi = max(yi - R, 0), min(yi + R + 1, H), max(xi - R, 0), min(xi + R + 1, W)
+            if yhi <= ylo or xhi <= xlo: continue
+            yy, xx = np.mgrid[ylo:yhi, xlo:xhi].astype(np.float32); u = (xx - xs) * np.cos(an) + (yy - y0) * np.sin(an); v = -(xx - xs) * np.sin(an) + (yy - y0) * np.cos(an)
+            hc[ylo:yhi, xlo:xhi] -= d * np.exp(-0.5 * (v / sg) ** 2) * np.clip(1 - (2 * u / L) ** 2, 0, 1)
+    h[:rows] += hc * w[:rows, None]
 
 
 def cap_geom(P, D):

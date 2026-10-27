@@ -16,6 +16,7 @@
 !/build_studio_exe.py
 !/studio_readme.py
 !/zip_studio.py
+!/zip_studio_output.py
 !/make_skin_kit.py
 !/esp_patch.py
 !/facegen_refresh.py
@@ -49,6 +50,7 @@
 !/twilek_face_tool/data/
 /twilek_face_tool/data/*
 !/twilek_face_tool/data/lekku_layout_v7_*.json
+!/twilek_face_tool/data/lekku_layout_v9_*.json
 
 # PyNifly (vendored: the Studio reads and writes NIFs with it)
 !/twilek_face_tool/pynlib/
