@@ -105,6 +105,10 @@ def merge_cfg(base, over):
 
 
 OBSOLETE_ASSETS = ("lekku_texture", "lekku_normal")                                         # the original-layout lekku color / normal map (Studio before 2026-10-16)
+# TEMPORARY (2026-11-13): the viewers show the load order's winning lekku normal map instead of the one in Twi'lek Race 2.0, because the smooth base
+# (no crease rings) is only in the TEST markings mod so far. Normally the Studio must use the included reference (patches can sit on patches).
+# Set to False (or remove) once the release ships the smooth FemaleLekku_n / MaleLekku_n inside Twi'lek Race 2.0.
+TEMP_LEKKU_N_FROM_LOAD_ORDER = False                                                    # off since 11-13 late: JOJ's Twi'lek Race 2.0 has the smooth maps now
 OBSOLETE_DATA = ("female_shells", "male_shells", "LynMeLekku.nif", "lekku_colour_base.dds", "LynMeLekku.dds", "LynMeLekku_n.DDS")   # copies the Studio used to carry
 
 
@@ -584,9 +588,25 @@ class Session:
         X, N, T, UV = self.shell_geometry(sex, name)
         return dict(P=np.asarray(X, np.float32), N=np.asarray(N, np.float32), UV=np.asarray(UV, np.float32), T=np.asarray(T, np.uint32), TAN=np.asarray(tangents(X, T, UV, N), np.float32))
 
+    def installed_lekku_n(self, sex):
+        """the path of the load order's winner of textures/Twilek/<Sex>Lekku_n.dds (the setup chosen in the Studio, else the one it is installed in), or None"""
+        if not TEMP_LEKKU_N_FROM_LOAD_ORDER: return None
+        ch = self.cfg.get("setup"); key = repr(ch)
+        if getattr(self, "_setup_key", None) != key:
+            self._setup_key = key; self._setup = None
+            try:
+                import modlist as M
+                self._setup = M.open_setup(ch["kind"], ch["path"], ch.get("profile") or None) if ch and os.path.exists(ch.get("path") or "") else M.find_setup(APP)
+            except Exception: self._setup = None
+        if self._setup is None: return None
+        try: hit = self._setup.find("textures/Twilek/%sLekku_n.dds" % ("Female" if sex == "female" else "Male"))
+        except Exception: return None
+        return hit[1] if hit and os.path.exists(hit[1]) else None
+
     def lekku_normal(self, sex, size=2048):
-        """the mod's lekku normal map (tangent space, the mod's layout) for the viewer, reduced"""
-        p = self.cfg["assets"].get(sex + "_lekku_n") or ""
+        """the lekku normal map the game uses (tangent space, the mod's layout) for the viewer, reduced: the included one (Twi'lek Race 2.0),
+        or while TEMP_LEKKU_N_FROM_LOAD_ORDER is on the load order's winner (the TEST mod's smooth base)"""
+        p = self.installed_lekku_n(sex) or self.cfg["assets"].get(sex + "_lekku_n") or ""
         if not os.path.exists(p): return None
         key = ("n", p, size)
         if key not in self._lekku_raw: self._lekku_raw[key] = down(read_dds(p), size)

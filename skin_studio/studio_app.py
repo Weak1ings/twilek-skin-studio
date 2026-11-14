@@ -20,7 +20,7 @@ from PySide6.QtCore import Qt, QThread, QTimer, Signal, QObject, QRectF
 from PySide6.QtGui import QColor, QPalette, QDesktopServices, QPainter, QPen, QImage
 from PySide6.QtCore import QUrl
 from PySide6.QtWidgets import (QApplication, QCheckBox, QColorDialog, QComboBox, QDialog, QFileDialog, QFormLayout, QFrame, QGridLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit, QMainWindow,
-                               QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QSlider, QSplitter, QTabBar, QVBoxLayout, QWidget)
+                               QMenu, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QSlider, QSplitter, QTabBar, QVBoxLayout, QWidget)
 import studio_core as C
 import modlist as M
 import studio_match as MT
@@ -336,7 +336,12 @@ class Main(QMainWindow):
         self.cb_shell = QCheckBox("Lekku"); self.cb_shell.setChecked(True); self.cb_head = QCheckBox("Head"); self.cb_head.setChecked(True); self.cb_flat = QCheckBox("Unlit (colors only)"); self.cb_nrm = QCheckBox("Show normals")
         self.cb_shell.toggled.connect(lambda on: self.view.set_visible("shell", on)); self.cb_head.toggled.connect(lambda on: self.view.set_visible("head", on)); self.cb_flat.toggled.connect(self.view.set_flat); self.cb_nrm.toggled.connect(self.view.set_show_normals)
         self.tint = QPushButton("Skin tint…"); self.tint.setToolTip("Tint color multiplied onto both head and lekku (the game tints both with your skin tone / face tint)"); self.tint.clicked.connect(self.pick_tint)
-        for w in (self.cb_head, self.cb_shell, self.cb_flat, self.cb_nrm, self.tint): row.addWidget(w)
+        self.btn_preset = QPushButton("RaceMenu preset…"); self.btn_preset.setToolTip("Show a RaceMenu preset on the 3D view: its skin tone, makeup / face tints, face paint and lekku markings (to match markings to the face)")
+        pm = QMenu(self.btn_preset); pm.addAction("Load preset…", self.load_preset); self.act_preset_layers = pm.addAction("Preset layers (on / off)…", self.open_preset_layers)
+        self.act_preset_off = pm.addAction("Remove preset", self.remove_preset); self.act_preset_off.setEnabled(False); self.act_preset_layers.setEnabled(False); self.btn_preset.setMenu(pm)
+        self.preset = None; self.preset_look = None; self.preset_resolver = None; self._tone_before = None; self.preset_off = set(); self.preset_win = None
+        self.btn_marks = QPushButton("Lekku markings…"); self.btn_marks.setToolTip("Make lekku markings (patterns for the Lekku Markings option) on the 3D lekku, or convert a picture painted elsewhere"); self.btn_marks.clicked.connect(self.open_markings)
+        for w in (self.cb_head, self.cb_shell, self.cb_flat, self.cb_nrm, self.tint, self.btn_preset, self.btn_marks): row.addWidget(w)
         row.addStretch(1)
         self.spin_label = QLabel("updating…"); self.spin_label.setStyleSheet("color:#9aa1ad"); self.spin_label.setVisible(False); self.spinner = Spinner(); row.addWidget(self.spin_label); row.addWidget(self.spinner)
         self.cbusy = {"female": False, "male": False}; self.cpending = {"female": False, "male": False}; self.loading = {"female": False, "male": False}; self.matching = {"female": False, "male": False}; self.building = False
@@ -477,6 +482,81 @@ class Main(QMainWindow):
         if reload and was:
             self.queue = was + [q for q in self.queue if q not in was]
             if not self.chain: self.chain = True; self.next_load()
+
+    # ------------------------------------------------------------------ a RaceMenu preset on the view (studio_preset)
+    def preset_filter(self, slot, rgb):
+        """the view's texture filter while a preset is shown: the head through the face tint + face paint, the lekku through the skin tone"""
+        L = self.preset_look
+        if L is None: return rgb
+        if slot == "head.diffuse": return L.head(rgb)
+        if slot == "shell.diffuse": return L.lekku(rgb)
+        return rgb
+
+    def load_preset(self, path=None):
+        import studio_preset as P
+        ch = self.chosen_setup()
+        try: ml = M.open_setup(*ch) if ch else None
+        except Exception: ml = None
+        if path is None:
+            last = self.cfg.get("last_preset") or ""
+            start = os.path.dirname(last) if os.path.isdir(os.path.dirname(last)) else (next(iter(P.presets_folders(ml)), "") if ml else "")
+            path, _ = QFileDialog.getOpenFileName(self, "RaceMenu preset", start, "RaceMenu presets (*.jslot)")
+            if not path: return
+        try: pr = P.load(path)
+        except Exception as exc: QMessageBox.warning(self, APP, "Could not read the preset: %s" % exc); return
+        self.cfg["last_preset"] = path
+        try: own = M.find_setup(path)                      # a preset inside a Mod Organizer 2 instance / Vortex / Data: ITS load order has its textures (user 11-12: CO 36 was not found)
+        except Exception: own = None
+        if own is not None: ml = own
+        if ml is None: QMessageBox.information(self, APP, "Choose the load order first (the bar at the top left): the preset's textures are read from it."); return
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            R = P.Resolver(ml, os.path.join(C.WORK, "preset_cache"), log=lambda s_: None); R.index()
+            pr["worn"] = P.worn_hair(pr, R); self.preset_off = set(); look = P.Look(pr, R)
+            self.preset, self.preset_resolver, self.preset_look = pr, R, look; pr["setup"] = "%s %s" % (getattr(ml, "kind", ""), getattr(ml, "where", "") or getattr(ml, "base", ""))
+            if self._tone_before is None: self._tone_before = self.view.tone
+            self.view.set_tone((1.0, 1.0, 1.0)); self.view.set_filter(self.preset_filter)                 # the preset's skin tone replaces the Skin tint
+        finally: QApplication.restoreOverrideCursor()
+        self.act_preset_off.setEnabled(True); self.act_preset_layers.setEnabled(True); self.btn_preset.setText("Preset: " + pr["name"]); self.tint.setEnabled(False)
+        self.log("  textures read from the load order of %s%s" % (getattr(ml, "base", None) or getattr(ml, "where", ""), (" (profile '%s')" % ml.profile) if getattr(ml, "profile", "") else ""))
+        if self.preset_win is not None: self.preset_win.refill()
+        self.log("RaceMenu preset '%s': skin tone #%02x%02x%02x, %d face tints, %d face paint overlays, lekku markings of %d styles (worn: %s)." % (
+            pr["name"], *(int(round(c * 255)) for c in pr["tone"]), len(pr["tints"]), len(pr["face"]), len(pr["lekku"]), pr["worn"] or "unknown"))
+        if look.missing: self.log("  not in the load order (not shown): " + ", ".join(look.missing))
+        if getattr(self, "mk_win", None) is not None: self.mk_win.preset_changed()
+
+    def set_preset_layer(self, key, on):
+        """the layer list switched a preset layer on / off: a new look, every view shows it"""
+        if self.preset is None: return
+        (self.preset_off.discard if on else self.preset_off.add)(key)
+        import studio_preset as P
+        self.preset_look = P.Look(self.preset, self.preset_resolver, self.preset_off)
+        self.view.set_filter(self.preset_filter)
+        if getattr(self, "mk_win", None) is not None and self.mk_win.view.tex_filter is not None: self.mk_win.view.set_filter(self.preset_filter)
+
+    def open_preset_layers(self):
+        if self.preset is None: return
+        if self.preset_win is None:
+            import studio_preset_ui as PU
+            self.preset_win = PU.PresetLayers(self)
+        self.preset_win.refill(); self.preset_win.show(); self.preset_win.raise_(); self.preset_win.activateWindow()
+
+    def remove_preset(self):
+        self.preset = self.preset_look = self.preset_resolver = None; self.view.set_filter(None); self.act_preset_layers.setEnabled(False)
+        if self.preset_win is not None: self.preset_win.hide()
+        if self._tone_before is not None: self.view.set_tone(self._tone_before); self._tone_before = None
+        self.act_preset_off.setEnabled(False); self.btn_preset.setText("RaceMenu preset…"); self.tint.setEnabled(True); self.log("RaceMenu preset removed from the view.")
+        if getattr(self, "mk_win", None) is not None: self.mk_win.preset_changed()
+
+    def open_markings(self):
+        """the Lekku markings window (studio_markings_ui): one per Studio, kept when closed"""
+        if getattr(self, "mk_win", None) is None:
+            try:
+                import studio_markings_ui as MKU
+                self.mk_win = MKU.MarkingsWindow(self)
+            except Exception as exc:
+                traceback.print_exc(); QMessageBox.warning(self, APP, "The Lekku markings window could not open: %s" % exc); return
+        self.mk_win.show(); self.mk_win.raise_(); self.mk_win.activateWindow()
 
     def session(self):
         if self.S is None or self.S.cfg is not self.cfg:
@@ -900,7 +980,11 @@ def main():
     for i, a_ in enumerate(argv):                                                   # --overwrite <mod folder>  /  --overwrite=<mod folder>
         if a_ == "--overwrite" and i + 1 < len(argv): overwrite = argv[i + 1]; del argv[i:i + 2]; break
         if a_.startswith("--overwrite="): overwrite = a_.split("=", 1)[1]; del argv[i]; break
-    app = QApplication(argv); dark(app); w = Main(argv[1] if len(argv) > 1 else None, overwrite); w.show(); sys.exit(app.exec())
+    marks = "--markings" in argv
+    if marks: argv.remove("--markings")
+    app = QApplication(argv); dark(app); w = Main(argv[1] if len(argv) > 1 else None, overwrite); w.show()
+    if marks: w.open_markings()
+    sys.exit(app.exec())
 
 
 if __name__ == "__main__":

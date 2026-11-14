@@ -17,6 +17,8 @@ from PySide6.QtOpenGLWidgets import QOpenGLWidget
 from PySide6.QtWidgets import QWidget
 
 GL_TRIANGLES, GL_FLOAT, GL_DEPTH_TEST, GL_COLOR_BUFFER_BIT, GL_DEPTH_BUFFER_BIT, GL_MULTISAMPLE = 0x0004, 0x1406, 0x0B71, 0x4000, 0x0100, 0x809D
+GL_BLEND, GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_LEQUAL, GL_LESS, GL_POLYGON_OFFSET_FILL = 0x0BE2, 0x0302, 0x0303, 0x0203, 0x0201, 0x8037
+PARTS = ("head", "shell", "marks")                                         # drawn in this order; 'marks' = the lekku markings layer (alpha blended, studio_markings)
 STRIDE = 12 * 4                                                             # pos3 normal3 uv2 tangent4 (tangent + handedness: the lekku normal map is tangent space)
 
 VERTEX_SHADER = """
@@ -57,6 +59,7 @@ uniform float u_gloss;
 uniform float u_spec;
 uniform int u_flat;            // 1: unlit, colors as painted
 uniform int u_show_normals;    // 1: show the shading normal as a color
+uniform int u_alpha;           // 1: the diffuse alpha is the coverage (the markings layer)
 varying vec2 v_uv;
 varying vec3 v_normal;
 varying vec4 v_tan;
@@ -82,8 +85,10 @@ void main() {
     vec3 nv = normalize(mat3(u_modelview) * n);
     if (u_show_normals == 1) { gl_FragColor = vec4(nv * 0.5 + 0.5, 1.0); return; }
     vec3 v = normalize(-v_view_pos);
-    vec3 albedo = to_linear(texture2D(u_diffuse, v_uv).rgb) * u_tone;
-    if (u_flat == 1) { gl_FragColor = vec4(pow(clamp(albedo, 0.0, 1.0), vec3(1.0 / 2.2)), 1.0); return; }
+    vec4 tex = texture2D(u_diffuse, v_uv);
+    float alpha = u_alpha == 1 ? tex.a : 1.0;
+    vec3 albedo = to_linear(tex.rgb) * u_tone;
+    if (u_flat == 1) { gl_FragColor = vec4(pow(clamp(albedo, 0.0, 1.0), vec3(1.0 / 2.2)), alpha); return; }
     float ndl = dot(nv, u_light);
     float key = max(ndl, 0.0);
     vec3 key_color = vec3(1.0, 0.95, 0.88) * u_rig.x;
@@ -98,16 +103,16 @@ void main() {
     vec3 color = albedo * light;
     vec3 h = normalize(u_light + v);
     color += key_color * (pow(max(dot(nv, h), 0.0), u_gloss) * (u_gloss + 8.0) / 25.0 * u_spec * key);
-    gl_FragColor = vec4(pow(tonemap(color * u_rig.w), vec3(1.0 / 2.2)), 1.0);
+    gl_FragColor = vec4(pow(tonemap(color * u_rig.w), vec3(1.0 / 2.2)), alpha);
 }
 """
 
-SLOTS = ("head.diffuse", "head.msn", "head.sk", "shell.diffuse", "shell.msn")
+SLOTS = ("head.diffuse", "head.msn", "head.sk", "shell.diffuse", "shell.msn", "marks.diffuse")   # marks.diffuse is RGBA
 
 
 def to_qimage(rgb: np.ndarray) -> QImage:
     h, w = rgb.shape[:2]
-    rgba = np.empty((h, w, 4), np.uint8); rgba[..., :3] = rgb[..., :3]; rgba[..., 3] = 255
+    rgba = np.empty((h, w, 4), np.uint8); rgba[..., :3] = rgb[..., :3]; rgba[..., 3] = rgb[..., 3] if rgb.shape[2] == 4 else 255
     return QImage(rgba.data, w, h, 4 * w, QImage.Format.Format_RGBA8888).copy()
 
 
@@ -136,13 +141,14 @@ class SkinView(QOpenGLWidget):
     unavailable = Signal(str)
     stroke = Signal(float, float, float)              # a brush hit on the head (model coordinates) while paint mode is on
     stroke_end = Signal()
+    hit = Signal(object)                              # paint mode: (part, triangle, (u, v) barycentric, point) of every hit on paint_part
 
     def __init__(self, parent=None):
         super().__init__(parent)
         fmt = QSurfaceFormat(); fmt.setDepthBufferSize(24); fmt.setSamples(4); self.setFormat(fmt)
         self.setMinimumSize(320, 320); self.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
         self.meshes: dict[str, np.ndarray] = {}                         # "head" / "shell" -> corner data
-        self.visible = {"head": True, "shell": True}
+        self.visible = {"head": True, "shell": True, "marks": True}
         self.light = (35.0, 30.0)                                       # rotation, height (degrees)
         self.rig = [2.4, 0.5, 0.25, 1.0]                                # key, ambient, camera fill, exposure
         self.tone = (1.0, 1.0, 1.0)
@@ -152,29 +158,49 @@ class SkinView(QOpenGLWidget):
         self.yaw, self.pitch, self.distance = 0.0, 8.0, 60.0
         self.target = np.array([0.0, 0.0, 0.0], np.float32); self.radius = 30.0
         self._home = (0.0, 8.0, self.target.copy(), 60.0)
-        self._drag = None; self.paint_mode = False; self._head_geo = None; self.brush_units = 2.0; self.setMouseTracking(True); self._ring = _Ring(self)
+        self._drag = None; self.reset_on_double_click = True; self.paint_mode = False; self._head_geo = None; self._geo = {}; self.paint_part = "head"; self.brush_units = 2.0; self.setMouseTracking(True); self._ring = _Ring(self); self._pre = {}
         self._program = None; self._buffers = {}; self._textures = {}
         self._pending_mesh = False; self._pending_tex: dict[str, object] = {}; self._sources: dict[str, object] = {}
+        self._raw: dict[str, object] = {}; self.tex_filter = None                # tex_filter(slot, rgb) -> rgb: a look laid over the textures shown (a RaceMenu preset, studio_preset)
         self._failed = ""; self._initialized = False
 
     # ------------------------------------------------------------------ public API
     def set_meshes(self, head: dict | None, shell: dict | None, frame: bool = True):
         self.meshes = {}
-        if head is not None: self.meshes["head"] = corners(head); self._head_geo = (np.asarray(head["P"], float), np.asarray(head["T"]).astype(np.int64))
-        if shell is not None: self.meshes["shell"] = corners(shell)
+        marks = self.meshes.get("marks"); self.meshes = {}; self._geo = {k: v for k, v in self._geo.items() if k == "marks"}
+        if head is not None: self.meshes["head"] = corners(head); self._head_geo = (np.asarray(head["P"], float), np.asarray(head["T"]).astype(np.int64)); self._geo["head"] = self._head_geo
+        else: self._head_geo = None
+        if shell is not None: self.meshes["shell"] = corners(shell); self._geo["shell"] = (np.asarray(shell["P"], float), np.asarray(shell["T"]).astype(np.int64))
+        if marks is not None: self.meshes["marks"] = marks
         self._pending_mesh = True
-        if frame and head is not None:
-            P = head["P"]; lo, hi = P.min(0), P.max(0); c = (lo + hi) / 2
+        fr = head if head is not None else shell                                   # the head frames the view (only the lekku shown: the lekku)
+        if frame and fr is not None:
+            P = fr["P"]; lo, hi = P.min(0), P.max(0); c = (lo + hi) / 2
             self.radius = float(np.linalg.norm(hi - lo)) / 2 * 0.9
             self._home = (0.0, 8.0, np.array([c[0], c[1], c[2] - 2.0], np.float32), self.radius * 3.6)
             self.reset_view()
         self.update()
 
+    def set_part(self, part: str, mesh: dict | None):
+        """set or remove one part's mesh alone (the markings layer: 'marks') without touching the others"""
+        if mesh is None: self.meshes.pop(part, None); self._geo.pop(part, None)
+        else: self.meshes[part] = corners(mesh); self._geo[part] = (np.asarray(mesh["P"], float), np.asarray(mesh["T"]).astype(np.int64))
+        self._pending_mesh = True; self.update()
+
     def set_texture(self, slot: str, rgb: np.ndarray | None):
+        self._raw[slot] = rgb
+        if rgb is not None and self.tex_filter is not None:
+            try: rgb = self.tex_filter(slot, rgb)
+            except Exception as exc: self.unavailable.emit("the preset could not be applied: %s" % exc)
         self._pending_tex[slot] = rgb
         if rgb is None: self._sources.pop(slot, None)
         else: self._sources[slot] = rgb
         self.update()
+
+    def set_filter(self, fn):
+        """set (or None: remove) the texture filter and show every texture through it again"""
+        self.tex_filter = fn
+        for slot, rgb in list(self._raw.items()): self.set_texture(slot, rgb)
 
     def set_visible(self, part: str, on: bool): self.visible[part] = on; self.update()
     def set_light(self, rotation: float, height: float): self.light = (rotation, height); self.update()
@@ -295,8 +321,13 @@ class SkinView(QOpenGLWidget):
             p.setUniformValue("u_rig", QVector4D(*self.rig)); p.setUniformValue("u_tone", QVector3D(*(c ** 2.2 for c in self.tone)))
             p.setUniformValue1f("u_soft", float(self.soft)); p.setUniformValue1f("u_gloss", float(self.gloss)); p.setUniformValue1f("u_spec", float(self.spec))
             p.setUniformValue1i("u_flat", int(self.flat)); p.setUniformValue1i("u_show_normals", int(self.show_normals))
-            for part in ("head", "shell"):
+            for part in PARTS:
                 if part not in self._buffers or not self.visible.get(part): continue
+                marks = part == "marks"
+                p.setUniformValue1i("u_alpha", int(marks)); p.setUniformValue("u_tone", QVector3D(*((1.0, 1.0, 1.0) if marks else (c ** 2.2 for c in self.tone))))
+                if marks:                                                           # over the lekku: blended, no depth writes, pulled a little towards the camera
+                    f.glEnable(GL_BLEND); f.glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA); f.glDepthFunc(GL_LEQUAL); f.glDepthMask(False)
+                    f.glEnable(GL_POLYGON_OFFSET_FILL); f.glPolygonOffset(-1.0, -2.0)
                 buf, count = self._buffers[part]
                 for unit, (slot, uniform) in enumerate((("msn", "u_normal_map"), ("diffuse", "u_diffuse"), ("sk", "u_subsurface"))):
                     tex = self._textures.get(part + "." + slot)
@@ -310,6 +341,7 @@ class SkinView(QOpenGLWidget):
                     loc = p.attributeLocation(name)
                     if loc >= 0: p.enableAttributeArray(loc); p.setAttributeBuffer(loc, GL_FLOAT, off, size, STRIDE)
                 f.glDrawArrays(GL_TRIANGLES, 0, count); buf.release()
+                if marks: f.glDisable(GL_BLEND); f.glDepthMask(True); f.glDepthFunc(GL_LESS); f.glDisable(GL_POLYGON_OFFSET_FILL)
         except Exception as exc:
             import traceback; traceback.print_exc(); self.unavailable.emit("3D preview error (the view keeps going): %s" % exc)
         finally:
@@ -324,25 +356,47 @@ class SkinView(QOpenGLWidget):
                     if loc >= 0: p.disableAttributeArray(loc)
                 p.release()
             for unit in bound: f.glActiveTexture(0x84C0 + unit); f.glBindTexture(0x0DE1, 0)
-            f.glActiveTexture(0x84C0); f.glDisable(GL_DEPTH_TEST)
+            f.glActiveTexture(0x84C0); f.glDisable(GL_DEPTH_TEST); f.glDisable(GL_BLEND); f.glDepthMask(True); f.glDepthFunc(GL_LESS); f.glDisable(GL_POLYGON_OFFSET_FILL)
         except Exception: pass
 
     # ------------------------------------------------------------------ mouse
     def pick_head(self, pos):
         """3D point on the head under a widget position (model coordinates) or None"""
-        if self._head_geo is None: return None
+        r = self.pick(pos, "head"); return None if r is None else r[2]
+
+    def pick(self, pos, part):
+        """(triangle, (u, v) barycentric, 3D point) of the nearest hit on a part's mesh under a widget position, or None"""
+        geo = self._geo.get(part)
+        if geo is None: return None
         import studio_ear as EAR
         w, h = max(1, self.width()), max(1, self.height()); proj, view = self._matrices(w, h)
         inv = (proj * view).inverted(); inv = inv[0] if isinstance(inv, tuple) else inv
         nx, ny = 2.0 * pos.x() / w - 1.0, 1.0 - 2.0 * pos.y() / h
         p0 = inv.map(QVector4D(nx, ny, -1.0, 1.0)); p1 = inv.map(QVector4D(nx, ny, 1.0, 1.0))
         a = np.array([p0.x(), p0.y(), p0.z()]) / p0.w(); b = np.array([p1.x(), p1.y(), p1.z()]) / p1.w(); d = (b - a) / np.linalg.norm(b - a)
-        r = EAR.ray_triangles(a, d, *self._head_geo)
-        return None if r is None else a + d * r[0]
+        pre = self._pre.get(part)
+        if pre is None or pre[0] is not geo:                                 # per mesh, once: corners, edges, centres and reach of every triangle
+            P, T = geo; A = P[T[:, 0]]; E1, E2 = P[T[:, 1]] - A, P[T[:, 2]] - A; Cn = A + (E1 + E2) / 3.0
+            R2 = np.max([((A - Cn) ** 2).sum(1), ((A + E1 - Cn) ** 2).sum(1), ((A + E2 - Cn) ** 2).sum(1)], axis=0) * 1.0001 + 1e-12
+            pre = (geo, A, E1, E2, Cn, R2); self._pre[part] = pre
+        _, A, E1, E2, Cn, R2 = pre
+        s = Cn - a; tc = s @ d; near = np.nonzero((s * s).sum(1) - tc * tc <= R2)[0]  # the brush follows the mouse: test only triangles the ray passes close to
+        if not len(near): return None
+        r = EAR.ray_edges(a, d, A[near], E1[near], E2[near])
+        return None if r is None else (int(near[r[1]]), r[2], a + d * r[0])
 
     def _paint_at(self, pos):
-        hit = self.pick_head(pos)
-        if hit is not None: self.stroke.emit(float(hit[0]), float(hit[1]), float(hit[2]))
+        r = self.pick(pos, self.paint_part)
+        if r is None: return None
+        hit = r[2]; self.stroke.emit(float(hit[0]), float(hit[1]), float(hit[2])); self.hit.emit((self.paint_part, r[0], r[1], hit)); return r
+
+    def _paint_path(self, p0, p1):
+        """paint along the cursor's path from p0 to p1 in steps of about half the brush circle: a fast stroke keeps its shape (Qt sends one move per frame
+        at best, and none while the preview redraws) instead of jumping from where it was to where it is (user 11-13)"""
+        step = max(2.0, 0.5 * self._ring.r) if self._ring.isVisible() and self._ring.r > 0 else 4.0
+        dx, dy = p1.x() - p0.x(), p1.y() - p0.y(); n = max(1, min(96, int(math.ceil(math.hypot(dx, dy) / step)))); r = None
+        for k in range(1, n + 1): r = self._paint_at(QPointF(p0.x() + dx * k / n, p0.y() + dy * k / n))
+        self._update_ring(p1, r if r is not None else False)
 
     def mousePressEvent(self, e):
         btn = e.button(); L = btn == Qt.MouseButton.LeftButton
@@ -352,10 +406,13 @@ class SkinView(QOpenGLWidget):
         pan = btn in (Qt.MouseButton.RightButton, Qt.MouseButton.MiddleButton) or (L and e.modifiers() & Qt.KeyboardModifier.ShiftModifier)
         self._drag = ("pan" if pan else "rotate", e.position()); self.setCursor(Qt.CursorShape.ClosedHandCursor)
 
-    def _update_ring(self, pos):
-        """the brush circle at the cursor: its size is the brush radius (model units) seen from the camera at the hit point"""
-        hit = self.pick_head(pos) if (self.paint_mode and pos is not None) else None
-        if hit is None: self._ring.hide(); return
+    def _update_ring(self, pos, r=None):
+        """the brush circle at the cursor: its size is the brush radius (model units) seen from the camera at the hit point. r: the pick there, if done
+        already (False: it missed)"""
+        if r is False: r = None
+        elif r is None: r = self.pick(pos, self.paint_part) if (self.paint_mode and pos is not None) else None
+        if r is None: self._ring.hide(); return
+        hit = r[2]
         yaw, pitch = math.radians(self.yaw), math.radians(self.pitch)
         eye = self.target + np.array([math.sin(yaw) * math.cos(pitch), math.cos(yaw) * math.cos(pitch), math.sin(pitch)]) * self.distance
         depth = max(1.0, float(np.linalg.norm(hit - eye)))
@@ -367,7 +424,7 @@ class SkinView(QOpenGLWidget):
         if not self._drag:
             self._update_ring(e.position()); return
         mode, last = self._drag; pos = e.position(); dx, dy = pos.x() - last.x(), pos.y() - last.y(); self._drag = (mode, QPointF(pos))
-        if mode == "paint": self._paint_at(pos); self._update_ring(pos); return
+        if mode == "paint": self._paint_path(last, pos); return
         if mode == "rotate":
             self.yaw = (self.yaw + dx * 0.45) % 360.0; self.pitch = max(-85.0, min(85.0, self.pitch + dy * 0.35))
         else:
@@ -381,6 +438,7 @@ class SkinView(QOpenGLWidget):
         was = self._drag[0] if self._drag else None; self._drag = None; self.unsetCursor()
         if was == "paint": self.stroke_end.emit()
 
-    def mouseDoubleClickEvent(self, e): self.reset_view()
+    def mouseDoubleClickEvent(self, e):
+        if self.reset_on_double_click: self.reset_view()
     def wheelEvent(self, e):
         self.distance = max(self.radius * 0.4, min(self.radius * 12.0, self.distance * (0.88 ** (e.angleDelta().y() / 120.0)))); self.update()

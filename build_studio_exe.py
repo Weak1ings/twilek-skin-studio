@@ -54,6 +54,8 @@ def data_files(app):
     shutil.copyfile(head, os.path.join(d, "Twi'lekFHead.nif"))                                   # the head BEFORE the ear reshape (the Studio reshapes it)
     sys.path.insert(0, SRC_FACE); import lekku_uv as LU
     for sex in ("female", "male"): shutil.copyfile(LU.plan_path(sex), os.path.join(d, os.path.basename(LU.plan_path(sex))))   # the lekku layout (lekku_uv): pieces for the detail synthesis
+    import lekku_markings as LMK
+    for sex in ("female", "male"): shutil.copyfile(LMK.SCALP_FILE % sex, os.path.join(d, os.path.basename(LMK.SCALP_FILE % sex)))   # the markings' scalp layout
     fb = os.path.join(HERE, "data", "studio_fallback")                                      # the references for an install without skin textures (tools/studio_fallback.py)
     if not os.path.isdir(fb): raise SystemExit("missing %s: run tools/studio_fallback.py <release FOMOD folder>" % fb)
     shutil.copytree(fb, os.path.join(d, "fallback"), dirs_exist_ok=True)
@@ -86,6 +88,17 @@ def layers_and_readme(app):
         finally: shutil.rmtree(w, ignore_errors=True)
     os.makedirs(os.path.join(app, "work"), exist_ok=True)
     open(os.path.join(app, "README - Twilek Skin Studio.txt"), "w", encoding="utf8").write(studio_readme.TEXT)
+    markings_kit(app)
+
+
+def markings_kit(app):
+    """Blender kit/: the lekku markings kit for Blender (make_markings_kit.py; needs Blender and the mod install), or the kit of a released Studio (--assets)"""
+    dst = os.path.join(app, "Blender kit")
+    src = os.path.join(ASSETS, "Blender kit") if ASSETS else None
+    if src and os.path.isdir(src): shutil.copytree(src, dst, dirs_exist_ok=True); print("Blender kit: copied from --assets"); return
+    r = subprocess.run([sys.executable, os.path.join(HERE, "make_markings_kit.py"), "--out", dst])
+    if r.returncode != 0 or not os.path.exists(os.path.join(dst, "Lekku Markings Kit.blend")):
+        print("WARNING: no Blender kit (make_markings_kit.py failed: Blender or the mod install missing); the Studio works without it")
 
 
 def licence_and_source(app):

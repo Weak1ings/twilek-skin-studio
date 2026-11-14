@@ -1,7 +1,9 @@
 # Twi'lek Skin Studio
 
 The skin tool of **Twi'lek Race 2.0** (Skyrim Special Edition): it fits the Twi'lek head and lekku to any skin set. It builds the head textures with the hairline
-shading, removes the human ear from the female maps, and matches the lekku color to the skin, with a live 3D preview.
+shading, removes the human ear from the female maps, and matches the lekku color to the skin, with a live 3D preview. Since 1.1.0 it also designs
+**lekku markings** for the mod's three marking layers: regions (bands, rings, stripes, speckles, creases with their own relief), a brush or an imported
+picture on the 3D lekku, exported as a marking pack, with a RaceMenu preset's skin tone, face paint and markings shown for matching.
 
 The Studio is a separate download that requires Twi'lek Race 2.0. It is installed like a mod (`<mod>/tools/Twilek Skin Studio`) with Mod Organizer 2 or
 Vortex, or into the game's Data folder without a mod manager, and reads the Twi'lek mod's own lekku meshes, lekku color and normal maps and installed heads.
@@ -20,10 +22,10 @@ Vortex, or into the game's Data folder without a mod manager, and reads the Twi'
 
 | Path | What |
 | --- | --- |
-| `skin_studio/` | the program: `studio_app.py` (window + 3D view), `studio_core.py` (engine), `studio_cli.py` (command line), `studio_gl.py` (OpenGL preview), `studio_match.py`, `studio_transition.py`, `studio_ear.py`, `modlist.py` (Mod Organizer 2, Vortex, game folder); `_*.py` are development tests |
-| `twilek_face_tool/` | shared modules: head maps and ear work (`twilek_skin_match.py`, `twilek_face_tool.py`, `twilek_ear_detect.py`, `make_hd_head.py`), lekku layout and textures (`lekku_uv.py`, `lekku_detail.py`, `lekku_color.py`, `lekku_tex.py`), BSA reading; `data/lekku_layout_v9_*.json` = the lekku texture layout (v7 kept for reference); `pynlib/` = PyNifly (vendored) |
+| `skin_studio/` | the program: `studio_app.py` (window + 3D view), `studio_core.py` (engine), `studio_cli.py` (command line), `studio_gl.py` (OpenGL preview), `studio_match.py`, `studio_transition.py`, `studio_ear.py`, `modlist.py` (Mod Organizer 2, Vortex, game folder), `studio_markings.py` + `studio_markings_ui.py` (lekku markings designer), `studio_preset.py` + `studio_preset_ui.py` (RaceMenu preset view); `blender/` = the Blender markings kit script; `_*.py` are development tests |
+| `twilek_face_tool/` | shared modules: head maps and ear work (`twilek_skin_match.py`, `twilek_face_tool.py`, `twilek_ear_detect.py`, `make_hd_head.py`), lekku layout and textures (`lekku_uv.py`, `lekku_detail.py`, `lekku_color.py`, `lekku_tex.py`), the markings layout and creases (`lekku_markings.py`, `lekku_creases.py`, `data/markings_scalp_*.json`), BSA reading; `data/lekku_layout_v9_*.json` = the lekku texture layout (v7 kept for reference); `pynlib/` = PyNifly (vendored) |
 | `build_studio_exe.py` | packages `TwilekSkinStudio.exe` with PyInstaller (see "Building the program" below) |
-| `studio_readme.py`, `make_skin_kit.py`, `zip_studio.py`, `zip_studio_output.py` | the README, the image-editor layers, the zip of the packaged Studio and the empty "Twi'lek Skin Studio Output" mod |
+| `studio_readme.py`, `make_skin_kit.py`, `make_markings_kit.py`, `zip_studio.py`, `zip_studio_output.py` | the README, the image-editor layers, the Blender markings kit, the zip of the packaged Studio and the empty "Twi'lek Skin Studio Output" mod |
 | `data/studio_fallback/` | the lekku colour references for an install without skin textures (frozen: see `ANCHOR.txt`) |
 | `third_party/` | the source code of the bundled `NiflyDLL.dll`: PyNifly 29.1.0's NiflyDLL project and the nifly library it compiles in (both unmodified, GPL-3.0; see each folder's `SOURCE.txt`) |
 | `docs/images/` | the screenshots above |

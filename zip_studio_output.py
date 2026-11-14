@@ -5,7 +5,7 @@ created itself appears in Vortex only after a restart).
 usage: python tools/zip_studio_output.py [zip] [version]"""
 import os, sys, zipfile
 HERE = os.path.dirname(os.path.abspath(__file__)); ROOT = os.path.normpath(os.path.join(HERE, ".."))
-VERSION = sys.argv[2] if len(sys.argv) > 2 else "1.0.0"
+VERSION = sys.argv[2] if len(sys.argv) > 2 else "1.1.0"
 dst = sys.argv[1] if len(sys.argv) > 1 else os.path.join(ROOT, "Twi'lek Skin Studio Output - %s.zip" % VERSION)
 sys.path.insert(0, os.path.join(HERE, "skin_studio")); import modlist as M
 

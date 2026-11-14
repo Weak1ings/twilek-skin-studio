@@ -11,6 +11,7 @@
 !/skin_studio/
 /skin_studio/*
 !/skin_studio/*.py
+!/skin_studio/blender/
 
 # packaging of the Studio
 !/build_studio_exe.py
@@ -18,6 +19,7 @@
 !/zip_studio.py
 !/zip_studio_output.py
 !/make_skin_kit.py
+!/make_markings_kit.py
 !/esp_patch.py
 !/facegen_refresh.py
 !/studio_fallback.py
@@ -33,6 +35,8 @@
 !/twilek_face_tool/bsa_extract.py
 !/twilek_face_tool/lekku_color.py
 !/twilek_face_tool/lekku_detail.py
+!/twilek_face_tool/lekku_creases.py
+!/twilek_face_tool/lekku_markings.py
 !/twilek_face_tool/lekku_pose.py
 !/twilek_face_tool/lekku_snap.py
 !/twilek_face_tool/lekku_styles.py
@@ -51,6 +55,7 @@
 /twilek_face_tool/data/*
 !/twilek_face_tool/data/lekku_layout_v7_*.json
 !/twilek_face_tool/data/lekku_layout_v9_*.json
+!/twilek_face_tool/data/markings_scalp_*.json
 
 # PyNifly (vendored: the Studio reads and writes NIFs with it)
 !/twilek_face_tool/pynlib/

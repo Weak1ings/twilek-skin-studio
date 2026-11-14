@@ -58,6 +58,16 @@ class EarPaint:
         im = Image.open(path).convert("L").resize((self.S, self.S), Image.BILINEAR); self.mask = (np.asarray(im) > 100) & self.cov
 
 
+def ray_edges(origin, direction, A, E1, E2):
+    """ray_triangles on precomputed triangles (corner A, edges E1, E2: n x 3 each) -> (t, index into them, bary(u, v)) or None"""
+    h = np.cross(direction, E2); det = (E1 * h).sum(1); ok = np.abs(det) > 1e-12
+    inv = np.where(ok, 1.0 / np.where(ok, det, 1.0), 0.0); s = origin - A; u = (s * h).sum(1) * inv
+    q = np.cross(s, E1); v = (direction * q).sum(1) * inv; t = (E2 * q).sum(1) * inv
+    hit = ok & (u >= 0) & (v >= 0) & (u + v <= 1) & (t > 1e-6)
+    if not hit.any(): return None
+    i = int(np.argmin(np.where(hit, t, np.inf))); return float(t[i]), i, (float(u[i]), float(v[i]))
+
+
 def ray_triangles(origin, direction, P, T):
     """nearest hit of a ray with a triangle mesh (Moller-Trumbore, all triangles at once) -> (t, tri index, bary(u, v)) or None"""
     a, b, c = P[T[:, 0]], P[T[:, 1]], P[T[:, 2]]; e1, e2 = b - a, c - a

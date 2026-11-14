@@ -60,6 +60,40 @@ HOW TO USE
      (2-3 pairs along the hairline) and Apply. The colors around each point are averaged (pores and shadows are trimmed) and the lekku color is corrected. Build, screenshot again, repeat once.
      "Use the 3D view" does the same on the preview (a rough match before you go into the game; the game's light, ENB and eye adaptation change the screenshot colors).
 
+LEKKU MARKINGS (for the 'Lekku markings' option of Twi'lek Race 2.0)
+  "Lekku markings..." (next to the view options) opens a window that makes marking patterns for the three marking layers, without a painting program.
+  The marking is shown live on a lekku style (female or male, static or physics; the head too when that skin set is loaded). One marking file fits every
+  style of both sexes; a physics style uses the same layout as the static style it was made from, so a marking sits in the same place on both. The first
+  time a style is opened it is laid out (up to a minute for a physics style); it is remembered in work/markings_cache.
+  * Regions: "+ Lekku band" is a band along the lekku: press Pick next to From and click on the lekku where it starts, then Pick next to To (or tick "to the
+    tip"). "Around" makes it go all the way round, only over the outer (visible) side, only the inner side, or a stripe. "+ Scalp" covers the scalp from the
+    lekku roots up. Every region: both lekku (mirrored), the left or the right one; a fill (solid, speckles, rings, lines); a soft or wavy edge; a strength;
+    Add or Cut (a Cut removes what the regions above it painted). "Quick start" adds ready-made regions (also "Creases": the lekku's wrinkles as a fill, with their own controls - a crease look to start from, then density, irregular spacing, width, depth, how far round they wrap, how softly their ends fade, rotation round the lekku and its spread, tilt, waviness, variation and relief; "Variation" and "same on both lekku" give other random creases; limit them to a band or the outer side with the region's settings) (painted tips, bands, freckles, two-tone ...).
+  * Brush: paint or erase directly on the 3D lekku (right drag turns the view, middle drag moves it).
+  * Picture: a picture painted in another program (PNG, DDS, TGA, JPG; 1024 x 4096, the markings layout: left half = the left lekku, the scalp on top) is
+    used as the starting shape: its alpha, or its brightness when it has none (white = marking). Existing marking .dds files open the same way.
+    "Save painting guide..." writes the layout of the shown style as a picture to paint over.
+  * Export: choose the mod folder (the output folder by default), a pack name, a marking name and the size: 1024 x 4096 (standard), 2048 x 8192 (double:
+    sharper in close-ups, four times the file size) or 512 x 2048. Every size fits the same lekku meshes. It writes
+    textures/Actors/Character/Overlays/Twilek Lekku/<pack>/<marking>.dds and the _Dark / _Light brightness versions the game needs for dark and light colours.
+    Enable that folder as a mod after Twi'lek Race 2.0: the marking is in RaceMenu's Lekku Layer pattern sliders as '<pack>: <marking>'.
+  * "Save design..." keeps the regions, the brush and the picture (.json + .png) to change later.
+  The colour in the window is a preview only: in game the colour, opacity and glow are picked in RaceMenu (face paint 'Lekku Layer 1-3').
+
+RACEMENU PRESET ON THE VIEW
+  "RaceMenu preset..." > Load preset... shows a RaceMenu preset (.jslot, SKSE/Plugins/CharGen/Presets) on the 3D view: its skin tone, its face tints (makeup,
+  blush, lips, warpaint), its face paint overlays and its lekku markings, computed the way the game's shaders do. Its files are read from the load order
+  the preset belongs to (the Mod Organizer 2 instance, Vortex staging or Data folder it is in; otherwise the one chosen at the top left): loose files first,
+  then the BSA archives. "Preset layers (on / off)..." lists every face layer with its colour and amount: untick one to see the face without it; layers
+  whose picture is not installed are greyed out.
+  In the Lekku markings window the preset's three marking layers are shown with the new marking: on top of them, or replacing one layer (then in that
+  layer's colour and opacity), so a marking can be made to match the face. "Remove preset" goes back to the plain view (and the Skin tint).
+
+  Blender kit (Blender kit/ in this folder): Lekku Markings Kit.blend has seven lekku styles (female and male, short to extra long) that all show one picture,
+  Lekku Marking.png. Paint white on it in Blender's Texture Paint (X symmetry paints both lekku), save the picture (Image > Save), then Import picture in the
+  Lekku markings window and Export. Its README has the steps.
+  Command line: studio_markings.py convert <picture> --out <mod folder> --pack <pack> [--name <marking>] makes the three files from a picture.
+
 WITHOUT THE PROGRAM: resources/layers/ (female only)
   Transparent PNGs in the UV layout of the head textures (4096 for a 4096 diffuse, 2048 for 2048 maps; scale to your map size).
   * ear_zone_mask_*.png          grayscale mask of the vanilla ear area (feathered): repaint it from the surrounding skin in femalehead.dds, _s and _sk (content-aware fill / clone from cheek and temple).
@@ -79,5 +113,6 @@ FILES IN THIS FOLDER
   data/                              the original Twi'lek head (before the ear reshape; the program reshapes it) and the lekku layout
   bin/texconv.exe                    Microsoft DirectXTex texconv (MIT licence, see bin/texconv - LICENSE.txt)
   resources/layers/                  the layers above
+  Blender kit/                       the lekku markings kit for Blender (see LEKKU MARKINGS)
   work/                              the program's own storage (safe to delete; it is rebuilt)
 """

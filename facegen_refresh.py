@@ -332,6 +332,127 @@ def lekku_vs_release(root, main_zip):
     return bad
 
 
+MARK_LAYERS = 3                                                               # the Lekku Markings component's layers per hair part (<hair>_Mk1..3)
+
+
+def add_marking_layers(nif, models, find_mesh_fn, log=print):
+    """the Lekku Markings component adds extra head parts <hair>_Mk1..3 (the layer NIF Twilek\\Markings\\<style>, shape 'LekkuMarking') to every lekku hair part.
+    A FaceGen head must hold a shape for every head part the NPC has, or the engine drops it and builds the head at runtime: the brown face every follower
+    showed once the component was installed (11-13). A RaceMenu export made with the component has them (the Splotchy test). This adds the three layer
+    shapes to `nif` (its lekku shape is named after the hair part), each a copy of the layer NIF's shape with its default texture (transparent), skinned like
+    it; everything else is copied unchanged. models: {head part EditorID: MODL} of the markings plugins; find_mesh_fn(MODL) -> path.
+    -> True if changed (False: no lekku, the hair part has no layers, or the layers are there already and match)"""
+    import twilek_face_tool as F
+    NifFile = _nif()
+    from pyn.nifconstants import NODEID_NONE
+    src = NifFile(nif); lk_old = [s for s in src.shapes if is_lekku(s)]
+    if not lk_old: return False
+    if len(lk_old) != 1: raise SystemExit("%s: expected one lekku shape, found %s" % (nif, [s.name for s in lk_old]))
+    edid = lk_old[0].name; names = ["%s_Mk%d" % (edid, i) for i in range(1, MARK_LAYERS + 1)]
+    if names[0] not in models: return False
+    mesh = find_mesh_fn(models[names[0]])
+    if not mesh: raise SystemExit("%s: layer mesh %s of %s not found" % (nif, models[names[0]], names[0]))
+    h = NifFile(mesh); ly = [s for s in h.shapes if s.name == "LekkuMarking"]
+    if not ly: raise SystemExit("%s has no 'LekkuMarking' shape" % mesh)
+    ly = ly[0]; have = {s.name: s for s in src.shapes}
+    if all(n in have and len(have[n].verts) == len(ly.verts) and np.allclose(np.array(have[n].uvs), np.array(ly.uvs), atol=1e-6) for n in names): return False
+    types = F.block_types(nif); keep = [sh for sh in src.shapes if sh.name not in names]          # earlier layer shapes are replaced
+    bare = {s.name for s in keep if s.properties.shaderPropertyID == NODEID_NONE}
+    tmp = nif + ".marks.nif"; dst = NifFile(); dst.initialize("SKYRIMSE", tmp, root_type=src.root.blockname, root_name=src.rootName); dst.root.flags = src.root.flags
+    made = _copy_nodes(src, dst)
+    new_b = {b for b, vw in ly.bone_weights.items() if vw}
+    def chain(b):                                                                               # a bone the head does not have: under its parent as in the layer mesh
+        if b in made or b not in h.nodes: return made.get(b, dst.root)
+        par = h.nodes[b].parent; up = dst.root if par is None or par.id == h.root.id else chain(par.name)
+        made[b] = dst.add_node(b, _bone_xf(b, h), parent=up); return made[b]
+    for b in sorted(new_b): chain(b)
+    parent_of = {}
+    def copy(gs, gn, name, parent, fresh):
+        verts = [tuple(map(float, v)) for v in gs.verts]; tris = [tuple(int(i) for i in t) for t in gs.tris]; uvs = [tuple(map(float, u)) for u in gs.uvs]
+        nrm = [tuple(map(float, n)) for n in (gs.normals or [])] or None
+        if not int(gs.properties.vertexDesc) & 0x8: nrm = None
+        pr = type(gs.properties).from_buffer_copy(gs.properties); pr.shaderPropertyID = pr.alphaPropertyID = pr.skinInstanceID = pr.collisionID = NODEID_NONE; pr.controllerID = NODEID_NONE; pr.extraDataCount = 0
+        new = dst.createShapeFromData(name, verts, tris, uvs, nrm, props=pr, parent=parent); new.flags = gs.flags; new.properties.vertexDesc = gs.properties.vertexDesc
+        if gs.colors: new.set_colors(gs.colors)
+        if fresh or gs.name not in bare:
+            for slot, path in dict(gs.shader.textures).items():
+                if slot in F.RAW_SLOT and path: new.set_texture(slot, path)
+            shp = gs.shader.properties; newp = new.shader.properties; kp = {k: getattr(newp, k) for k in ('nameID', 'controllerID', 'textureSetID', 'extraDataCount', 'bufSize', 'bufType')}
+            ctypes.memmove(ctypes.addressof(newp), ctypes.addressof(shp), ctypes.sizeof(shp))
+            for k, v in kp.items(): setattr(newp, k, v)
+            newp.rootMaterialNameID = NODEID_NONE; new.shader.name = gs.shader.name or ''; new.save_shader_attributes()
+        if gs.has_alpha_property:
+            new.has_alpha_property = True; a = new.alpha_property; a.properties.flags = gs.alpha_property.properties.flags; a.properties.threshold = gs.alpha_property.properties.threshold; new.save_alpha_property()
+        new.skin(); new.transform = gs.transform; new.set_global_to_skin(gs.global_to_skin)
+        bones = [b for b, vw in gs.bone_weights.items() if vw]
+        for b in bones: new.add_bone(b, made[b].transform if b in made else (_bone_xf(b, gn) if fresh else (gn.nodes[b].transform if b in gn.nodes else None)))
+        for b in bones: new.set_skin_to_bone_xform(b, gs.get_shape_skin_to_bone(b))
+        for b in bones: new.setShapeWeights(b, gs.bone_weights[b])
+        if gs.partitions: new.set_partitions(gs.partitions, gs.partition_tris)
+        st = F.block_types(mesh) if fresh else types
+        if st[gs.properties.skinInstanceID] == "NiSkinInstance": new.demote_skin_instance()
+        if not fresh:
+            from pyn.pynifly import NiStringExtraData
+            for e in gs.extra_data():
+                if type(e).__name__ == "NiStringExtraData": NiStringExtraData.New(dst, name=e.name, string_value=e.string_data, parent=new)
+    for sh in keep:
+        copy(sh, src, sh.name, _parent_in(src, made, dst, sh), False)
+        if sh.name == edid:                                                                     # the layers right after their lekku, in the lekku's node (BSFaceGenNiNodeSkinned)
+            for n in names: copy(ly, h, n, _parent_in(src, made, dst, sh), True)
+    dst.save()
+    if bare: from nif_strip import strip_shaders; strip_shaders(tmp, names=bare); NifFile(tmp).save()
+    out = NifFile(tmp); chk = {s.name: (len(s.verts), len(s.tris), s.properties.shaderPropertyID != NODEID_NONE, s.parent.name if s.parent else None) for s in out.shapes}
+    want = {sh.name: (len(sh.verts), len(sh.tris), sh.name not in bare, sh.parent.name if sh.parent else None) for sh in keep}
+    want.update({n: (len(ly.verts), len(ly.tris), True, lk_old[0].parent.name if lk_old[0].parent else None) for n in names})
+    if chk != want: os.remove(tmp); raise SystemExit("add_marking_layers: %s came out wrong: %s" % (os.path.basename(nif), sorted(set(chk.items()) ^ set(want.items()))[:6]))
+    pn = lambda nd, f: None if nd.parent is None or nd.parent.id == f.root.id else nd.parent.name
+    flat = [b for b in new_b if b in h.nodes and b in out.nodes and pn(out.nodes[b], out) != pn(h.nodes[b], h) and pn(h.nodes[b], h) in out.nodes and b not in src.nodes]
+    if flat: os.remove(tmp); raise SystemExit("add_marking_layers: %s: bones not under their parent as in the layer mesh: %s" % (os.path.basename(nif), sorted(flat)[:6]))
+    if any(b not in src.nodes for b in new_b): log("  %s: new bones from the layer mesh: %s" % (os.path.basename(nif), sorted(b for b in new_b if b not in src.nodes)[:8]))
+    os.replace(tmp, nif); log("  %s: + %s (%d verts each, %s)" % (os.path.basename(nif), ", ".join(names), len(ly.verts), os.path.basename(mesh)))
+    return True
+
+
+def marking_layers_tree(root, markings_plugins, find_mesh_fn, log=print):
+    """add_marking_layers on every FaceGen head under `root` (any FaceGeom folder). -> number changed"""
+    models = {}
+    for pl in markings_plugins: models.update(hdpt_models(pl))
+    n = 0
+    for dp, dn, fs in os.walk(root):
+        if os.path.basename(os.path.dirname(dp)).lower() != "facegeom": continue
+        for f in sorted(fs):
+            if f.lower().endswith(".nif"): n += add_marking_layers(os.path.join(dp, f), models, find_mesh_fn, log)
+    return n
+
+
+def marking_problems(root, markings_plugins):
+    """FaceGen heads under `root` whose lekku hair part has layer head parts in `markings_plugins` but the head lacks the layer shapes (brown face) -> list"""
+    models = {}
+    for pl in markings_plugins: models.update(hdpt_models(pl))
+    bad = []
+    for dp, dn, fs in os.walk(root):
+        if os.path.basename(os.path.dirname(dp)).lower() != "facegeom": continue
+        for f in fs:
+            if not f.lower().endswith(".nif"): continue
+            n = _nif()(os.path.join(dp, f)); names = {s.name for s in n.shapes}
+            for sh in [s for s in n.shapes if is_lekku(s)]:
+                want = ["%s_Mk%d" % (sh.name, i) for i in range(1, MARK_LAYERS + 1)]
+                if want[0] in models and not all(w in names for w in want): bad.append("%s: no marking layers for %s" % (os.path.relpath(os.path.join(dp, f), root), sh.name))
+    return bad
+
+
+def marking_layers_from_zip(root, main_zip, log=print):
+    """marking_layers_tree for a follower package: the race / physics plugins and the layer meshes from the main release zip it ships with. -> (changed, problems)"""
+    import tempfile, zipfile
+    z = zipfile.ZipFile(main_zip); tmp = tempfile.mkdtemp(); names = {n.lower(): n for n in z.namelist()}
+    pls = [z.extract(n, tmp) for n in z.namelist() if n.lower().endswith(("/weak1ing's twi'lek race.esp", "/weak1ing's twi'lek lekku physics.esp"))]
+    def find(rel):
+        hit = [n for low, n in names.items() if low.endswith("/meshes/" + rel.lower().replace("\\", "/"))]
+        return z.extract(hit[0], tmp) if hit else None
+    n = marking_layers_tree(root, pls, find, log)
+    return n, marking_problems(root, pls)
+
+
 def refresh_tree(plugin, files_root, facegeom_dirs, log=print):
     parts = npc_lekku_parts(plugin); n = 0
     for d in facegeom_dirs:
@@ -348,4 +469,8 @@ def refresh_tree(plugin, files_root, facegeom_dirs, log=print):
 
 
 if __name__ == "__main__":
-    print(refresh_tree(sys.argv[1], sys.argv[2], sys.argv[3:]))
+    if len(sys.argv) > 1 and sys.argv[1] == "--marks":                                         # facegen_refresh.py --marks <markings mod folder> <root with FaceGeom folders>...
+        mk = sys.argv[2]; pls = [os.path.join(mk, f) for f in os.listdir(mk) if f.lower().endswith(".esp")]
+        fm = lambda rel: next((p for p in [os.path.join(mk, "meshes", rel.replace("/", "\\"))] if os.path.exists(p)), None)
+        print(sum(marking_layers_tree(r, pls, fm) for r in sys.argv[3:]))
+    else: print(refresh_tree(sys.argv[1], sys.argv[2], sys.argv[3:]))

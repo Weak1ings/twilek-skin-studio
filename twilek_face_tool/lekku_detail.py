@@ -29,6 +29,10 @@ FOLD_DEPTH = (0.010, 0.026); FOLD_SPACING = (0.35, 0.80); FOLD_SIGMA = (0.05, 0.
 CREASE_DEPTH = (0.002, 0.005); CREASE_SPACING = (0.14, 0.30); CREASE_SIGMA = (0.04, 0.06); CREASE_COVER = (0.15, 0.55); CREASE_WAVE = 0.06
 PIT_DEPTH = (0.0012, 0.003); PIT_RADIUS = (0.012, 0.03); PIT_SPACING = 0.10
 MICRO = 0.0007
+DETAIL_STRIP = 0.65                  # depth of all strip detail (pits, micro relief): 11-14 the lekku read as orange peel at grazing light next to the smooth head
+DETAIL_CAP = 0.5                     # (head ~1.5 deg median tilt; strip was 2.3, cap 3.0) -> both scaled to about the head's; the strip root's cap creases use DETAIL_CAP
+BASE_RINGS = 0.0                     # the wrinkle rings in the BASE map (1 = the 10-16 look). 0 since 11-13: drawn in the skin layout they skewed on posed styles;
+                                     # they live in the markings layout now (lekku_creases: the layers' normal map + the crease markings)
 ROOT_FADE = (14.0, 22.0)             # posed arc over which the rings fade in (none right at the scalp)
 GUT = 16                             # texels of each piece's surroundings that are filled too (mip-maps)
 # Line-like features are >= ~3 texels wide: SSE stores mesh UVs as half floats - at 4096 a vertex lands up to 1 texel off (2-texel steps for u, v >= 0.5),
@@ -87,7 +91,7 @@ def strip_frame(D, rng, sex):
         y = rng.uniform(0, spacing[1]) * D
         while y < rows:
             ai = A0 + y / D; fa = _smooth((ai - ROOT_FADE[0]) / (ROOT_FADE[1] - ROOT_FADE[0])) if fade else 1.0
-            s = rng.uniform(*sigma) * D; asym = rng.uniform(0.6, 1.4); d = rng.uniform(*depth) * fa; cov = rng.uniform(*cover); c = rng.uniform(0, 1)
+            s = rng.uniform(*sigma) * D; asym = rng.uniform(0.6, 1.4); d = rng.uniform(*depth) * fa * BASE_RINGS; cov = rng.uniform(*cover); c = rng.uniform(0, 1)
             lo = int(max(y - 5 * s - 2 * wave * D, 0)); hi = int(min(y + 5 * s * asym + 2 * wave * D + 1, rows))
             if hi > lo and d > 0:
                 ph = phi[lo:hi]; wav = np.zeros_like(ph)
@@ -136,7 +140,7 @@ def _root_creases(h, D, rng, A0, Xc, a, P):
             if yhi <= ylo or xhi <= xlo: continue
             yy, xx = np.mgrid[ylo:yhi, xlo:xhi].astype(np.float32); u = (xx - xs) * np.cos(an) + (yy - y0) * np.sin(an); v = -(xx - xs) * np.sin(an) + (yy - y0) * np.cos(an)
             hc[ylo:yhi, xlo:xhi] -= d * np.exp(-0.5 * (v / sg) ** 2) * np.clip(1 - (2 * u / L) ** 2, 0, 1)
-    h[:rows] += hc * w[:rows, None]
+    h[:rows] += hc * w[:rows, None] * (DETAIL_CAP / DETAIL_STRIP)                  # the whole frame is scaled by DETAIL_STRIP later: these end at DETAIL_CAP like the cap's
 
 
 def cap_geom(P, D):
@@ -212,6 +216,7 @@ def build(size=4096, seed=7, strength=1.0, sex="female"):
     P = LU.plan(sex); sc = size / LU.SIZE; D = P["D"] * sc
     frames = {0: strip_frame(D, np.random.default_rng(seed * 101 + 1), sex)}                      # v7: one strip frame, both lekku
     capf = cap_frame(P, D, np.random.default_rng(seed * 101 + 3))
+    frames = {k: (v[0] * DETAIL_STRIP,) + tuple(v[1:]) for k, v in frames.items()}; capf = (capf[0] * DETAIL_CAP,) + tuple(capf[1:])   # 11-14: the head's roughness
     Hgt, used, strip_used = render_layout(P, size, sex, frames, capf); Hgt *= strength
     N = to_normals(Hgt, D); N[~used] = (0, 0, 1)
     import twilek_face_tool as F; hp = Hgt - F.gauss(Hgt, 4 * sc); s99 = max(float(np.percentile(np.abs(hp[used]), 99)), 1e-9)
