@@ -122,6 +122,40 @@ def detail_layer(head_rgb, sex, size):
     return det, k, used
 
 
+def sync_overlaps(img, sex):
+    """make the layout's strip pieces agree where they overlap (11-15: a thin light ring at arc 22 in game). Each piece carries CUT_MARGIN units of its
+    neighbour past its cut, and a triangle crossing the cut reads part of its texture there. Below A_UNSHARE each lekku has its own hairline piece, beyond
+    it both share one strip; the shared strip's lower margin held colour ~9 levels lighter than the lekku there. Now every margin copies what its neighbour
+    holds on its OWN arcs: a hairline piece's upper margin = the shared strip, the shared strip's lower margin = the mean of the two hairline pieces, a
+    shared piece's margins = the next shared piece. Nothing on a piece's own arcs changes (an earlier version faded the lekku into the wrong margin and made
+    a wide band). img: uint8 or float (size, size, C) in the layout -> same type (alpha untouched)"""
+    from scipy.ndimage import map_coordinates
+    P = LU.plan(sex); n = img.shape[0]; sc = n / LU.SIZE; D = P["D"]; au = LU.A_UNSHARE[sex] if isinstance(LU.A_UNSHARE, dict) else LU.A_UNSHARE
+    src = np.asarray(img, np.float32); out = src.copy(); C = min(3, src.shape[2])
+    strips = [p for p in P["pieces"] if p["kind"] == "strip"]; shared = sorted([p for p in strips if p["a0"] >= au - 1e-6], key=lambda p: p["a0"])
+    hair = [p for p in strips if p["a1"] <= au + 1e-6]
+    def sample(p, a, phi):
+        ly = (a - p["a0"] + LU.CUT_MARGIN) * D; lx = (phi - 0.5) * LU.Wrow(a, sex) * D + p["w"] / 2
+        x, y = LU.to_tex(p, lx, ly)
+        return np.stack([map_coordinates(src[..., c], [y * sc - 0.5, x * sc - 0.5], order=1, mode="nearest") for c in range(C)], -1)
+    for p in strips:
+        (y0, y1, x0, x1), inside, fill, lx, ly = LD._footprint(p, sc, n, P)
+        a = ly / D + p["a0"] - LU.CUT_MARGIN; phi = (lx - p["w"] / 2) / (LU.Wrow(a, sex) * D) + 0.5
+        yy, xx = np.nonzero(fill); aa, pp = a[yy, xx], phi[yy, xx]; sub = out[y0:y1, x0:x1]
+        lo = (aa < p["a0"]) & (p["a0"] > LU.A_START + 1e-6); hi = (aa > p["a1"]) & (p["a1"] < LU.A_REP - 1e-6)
+        if lo.any():                                                                  # below the piece: the hairline pieces (mean) or the shared piece before it
+            if p in hair: pass
+            elif abs(p["a0"] - au) < 1e-6 and hair: sub[yy[lo], xx[lo], :C] = np.mean([sample(h, aa[lo], pp[lo]) for h in hair], 0)
+            else:
+                q = max((q for q in shared if q["a1"] <= p["a0"] + 1e-6), key=lambda q: q["a1"], default=None)
+                if q is not None: sub[yy[lo], xx[lo], :C] = sample(q, aa[lo], pp[lo])
+        if hi.any():                                                                  # past the piece: the shared piece holding those arcs
+            q = min((q for q in shared if q["a0"] >= p["a1"] - 1e-6 and q is not p), key=lambda q: q["a0"], default=None)
+            if q is not None: sub[yy[hi], xx[hi], :C] = sample(q, aa[hi], pp[hi])
+    if np.issubdtype(np.asarray(img).dtype, np.integer): out = np.clip(np.rint(out), 0, 255).astype(np.asarray(img).dtype)
+    return out
+
+
 def compose(base, layer):
     """base (size, size, 3) 0..1 + detail_layer(...) -> RGBA uint8 (transparent outside the pieces)"""
     det, k, used = layer
@@ -137,7 +171,7 @@ def make(old_rgb, head_rgb, sex, size=4096, base_map=None, new_rgb=None):
         import lekku_tex as LT
         b = LT.to_new(old_rgb, sex, 2048)                                                             # 2048 is plenty for a smoothed tone
         base = smooth_base(b, sex, size, cover=LT._COVER[(sex, 2048)])
-    return compose(base, detail_layer(head_rgb, sex, size))
+    return sync_overlaps(compose(base, detail_layer(head_rgb, sex, size)), sex)
 
 
 def main():

@@ -498,6 +498,7 @@ class Session:
                 res[..., :3] = np.clip(np.rint(tr.regional(res[..., :3], rg, rgw)), 0, 255).astype(np.uint8)
             except Exception as e:
                 self.log("regional recoloring skipped: %s" % e)
+        res = LC.sync_overlaps(res, sex)                                                                  # the layout's pieces agree where they overlap (no ring at the hairline cut, 11-15)
         return (res if rgba else np.ascontiguousarray(res[..., :3])), g, auto
 
     # ------------------------------------------------------------------------------- auto match

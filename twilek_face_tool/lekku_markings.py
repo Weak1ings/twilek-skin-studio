@@ -702,6 +702,36 @@ def bake_layer_normal(nif_path, normal_rgba, sex, size=(TEX_W, TEX_H), log=print
 SCALP_FILE = os.path.join(LU.DATA, "markings_scalp_%s.json")
 
 
+def bake_layer_map(nif_path, img, sex, size=(TEX_W, TEX_H)):
+    """any map of the lekku's own layout (float (H, W, C), e.g. the Advanced Skin RFAOS map) re-drawn in the MARKINGS layout of one style -> float (H, W, C):
+    each layer texel gets the value under it (no frame turning: plain data, not a normal map). Outside the style: the nearest baked texel (24 texels), then
+    the median of the baked ones"""
+    NifFile, _ = F.load_pynifly(); lk = _lekku_shape(NifFile(nif_path))
+    X = np.asarray(lk.verts, float); T = np.asarray(lk.tris, int); UV = np.asarray(lk.uvs, float)
+    uv, pr, (src, T2) = marking_uv(X, T, UV, sex); US = UV[src]
+    W, H = size; Hn, Wn = img.shape[:2]; C = img.shape[2]; out = np.zeros((H, W, C), np.float32); got = np.zeros((H, W), bool); px = uv * np.array([W, H], float)
+    for tri in T2:
+        a, b, c = px[tri]; x0, x1 = int(max(0, np.floor(min(a[0], b[0], c[0])))), int(min(W - 1, np.ceil(max(a[0], b[0], c[0]))))
+        y0, y1 = int(max(0, np.floor(min(a[1], b[1], c[1])))), int(min(H - 1, np.ceil(max(a[1], b[1], c[1]))))
+        if x1 < x0 or y1 < y0: continue
+        yy, xx = np.mgrid[y0:y1 + 1, x0:x1 + 1]; qx, qy = xx.ravel() + 0.5, yy.ravel() + 0.5
+        den = (b[1] - c[1]) * (a[0] - c[0]) + (c[0] - b[0]) * (a[1] - c[1])
+        if abs(den) < 1e-12: continue
+        w0 = ((b[1] - c[1]) * (qx - c[0]) + (c[0] - b[0]) * (qy - c[1])) / den; w1 = ((c[1] - a[1]) * (qx - c[0]) + (a[0] - c[0]) * (qy - c[1])) / den; w2 = 1 - w0 - w1
+        ins = (w0 >= -1e-4) & (w1 >= -1e-4) & (w2 >= -1e-4)
+        if not ins.any(): continue
+        su = w0[ins, None] * US[tri[0]] + w1[ins, None] * US[tri[1]] + w2[ins, None] * US[tri[2]]
+        sx = np.clip(su[:, 0] * Wn - 0.5, 0, Wn - 1.001); sy = np.clip(su[:, 1] * Hn - 0.5, 0, Hn - 1.001)
+        ix, iy = sx.astype(int), sy.astype(int); fx, fy = (sx - ix)[:, None], (sy - iy)[:, None]
+        s = img[iy, ix] * (1 - fx) * (1 - fy) + img[iy, ix + 1] * fx * (1 - fy) + img[iy + 1, ix] * (1 - fx) * fy + img[iy + 1, ix + 1] * fx * fy
+        out[yy.ravel()[ins], xx.ravel()[ins]] = s; got[yy.ravel()[ins], xx.ravel()[ins]] = True
+    if got.any():
+        from scipy.ndimage import distance_transform_edt
+        med = np.median(out[got], 0); d, (iy, ix) = distance_transform_edt(~got, return_indices=True); near = d <= 24
+        out[near & ~got] = out[iy[near & ~got], ix[near & ~got]]; out[~(got | near)] = med
+    return out
+
+
 def _weld(X, tol=1e-4):
     _, inv = np.unique(np.round(np.asarray(X, float) / tol).astype(np.int64), axis=0, return_inverse=True); return inv.ravel()
 

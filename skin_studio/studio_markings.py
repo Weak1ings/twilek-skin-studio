@@ -75,8 +75,13 @@ def _grid(W, H):
 
 
 _DOTS = {}
+JUNCTION_GUARD = (0.6, 1.2)            # units above the scalp band's lower edge / below the lekku rows' top that no speckle may reach into (11-15)
+
+
 def _dots(W, H, density, dot, seed, feather):
-    """a field of round speckles over a W x H picture of ONE half (TEX_W / 2 wide): density per square unit, radius 'dot' units (+-40 %), soft edge"""
+    """a field of round speckles over a W x H picture of ONE half (TEX_W / 2 wide): density per square unit, radius 'dot' units (+-40 %), soft edge.
+    No speckle crosses the scalp / lekku junction (JUNCTION_GUARD): the junction is a jagged line of whole triangles that lies a little differently on
+    every style, and a speckle there came out cut in half (user, 11-15)"""
     key = (W, H, round(density, 3), round(dot, 3), seed, round(feather, 2))
     if key in _DOTS: return _DOTS[key]
     sx, sy = W / TEX_W * K * 2, H / TEX_H * K                 # field pixels per unit (the field is one half: W pixels for TEX_W / 2 texels)
@@ -84,6 +89,9 @@ def _dots(W, H, density, dot, seed, feather):
     S = 4 if max(W, H) <= 2048 else 2                            # supersampled for round small dots
     img = Image.new("L", (W * S, H * S), 0); d = ImageDraw.Draw(img)
     xs = rng.uniform(0, W, n); ys = rng.uniform(0, H, n); rs = dot * rng.uniform(0.6, 1.4, n); vs = rng.uniform(0.65, 1.0, n)
+    fy = ys * TEX_H / H; rk = rs * K                              # full-size rows
+    ok = (fy + rk < CAP_BOTTOM - JUNCTION_GUARD[0] * K) | (fy - rk > TOP + JUNCTION_GUARD[1] * K)
+    xs, ys, rs, vs = xs[ok], ys[ok], rs[ok], vs[ok]
     for x, y, r, v in zip(xs, ys, rs, vs):
         rx, ry = max(0.5, r * sx) * S, max(0.5, r * sy) * S
         d.ellipse((x * S - rx, y * S - ry, x * S + rx, y * S + ry), fill=int(255 * v))
@@ -122,13 +130,21 @@ def render_region(r, W=TEX_W, H=TEX_H, height=False):
             ws = amp * np.sin(2 * np.pi * arc / wl)[:, None] if amp else 0.0     # wavy side edges
             a2 = (A_END + 50.0) if r["to_tip"] else r["a1"]
             lo, hi = min(r["a0"], a2), max(r["a0"], a2)
-            m = _ramp(arc[:, None] - (lo + wa), f) * (1.0 if r["to_tip"] else _ramp((hi + wa) - arc[:, None], f))
+            root = lo <= A_START + 0.25                                  # starts at the root: no fade-in there (the jagged junction would show it, 11-15)
+            m = (np.ones_like(arc)[:, None] if root else _ramp(arc[:, None] - (lo + wa), f)) * (1.0 if r["to_tip"] else _ramp((hi + wa) - arc[:, None], f))
             uu = u[None, :] + ws; w2 = max(0.05, r["width"]) / 2
             if r["around"] == "outer": m = m * _ramp(w2 - np.abs(uu), f)
             elif r["around"] == "inner": m = m * _ramp(np.abs(uu) - w2, f)
             elif r["around"] == "stripe": m = m * _ramp(w2 - np.abs(uu - r["offset"]), f)
             m = m * _fill(r, W, H, s, arc[:, None] - lo, u[None, :], y0, height=height)
             out[y0:, x0:x0 + hw] = keep(out[y0:, x0:x0 + hw], m)
+            if root and r["around"] == "full" and r.get("reach", 0) > 0:  # ... and carries on up the scalp by 'reach', fading out there (the same on every style)
+                srow = ys <= CAP_BOTTOM + K * 0.5; y1 = int(srow.sum()); d = (CAP_BOTTOM - ys[:y1]) / K
+                us = (xs[x0:x0 + hw] - TEX_W / 2) / K; was = amp * np.sin(2 * np.pi * us / wl)[None, :] if amp else 0.0
+                ms = _ramp((r["reach"] + was) - d[:, None], max(f, 0.8))
+                if r["side"] != "both": ms = ms * _ramp(s * us[None, :], 0.6)
+                ms = ms * _fill(r, W, H, s, -d[:, None], np.abs(us)[None, :], 0, y1, height=height)
+                out[:y1, x0:x0 + hw] = keep(out[:y1, x0:x0 + hw], ms)
     else:                                                                # the scalp cap: from the band's lower edge (the lekku roots) up 'reach' units
         rows = ys <= CAP_BOTTOM + K * 0.5; y1 = int(rows.sum()); d = (CAP_BOTTOM - ys[:y1]) / K
         for s in _halves(r["side"]):
