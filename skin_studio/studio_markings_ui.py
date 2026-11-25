@@ -3,14 +3,14 @@ studio_markings_ui - the Skin Studio's 'Lekku markings' window (2026-11-12): mak
 painting program. The marking is built from REGIONS set up on the 3D lekku (click where a band starts and ends), a brush, and/or a picture painted elsewhere
 (PNG / DDS: the converter), shown live on the chosen style, and exported into a marking pack (mid grey + _Dark + _Light). The engine is studio_markings.
 """
-import os
+import copy, math, os
 import numpy as np
 import threading
 from PySide6.QtCore import QObject, Qt, QTimer, Signal
-from PySide6.QtGui import QColor
+from PySide6.QtGui import QColor, QKeySequence, QShortcut
 from PySide6.QtWidgets import (QApplication, QCheckBox, QColorDialog, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QFrame, QGridLayout, QGroupBox,
-                               QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMessageBox, QPushButton, QScrollArea, QSlider,
-                               QSpinBox, QSplitter, QVBoxLayout, QWidget)
+                               QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMessageBox, QPushButton, QScrollArea, QSizePolicy, QSlider,
+                               QSpinBox, QSplitter, QToolButton, QVBoxLayout, QWidget)
 
 import studio_core as C
 import studio_gl as G
@@ -21,8 +21,10 @@ CREASE_KEYS = tuple(c[0] for c in LCR.CONTROLS)
 
 TITLE = "Lekku markings"
 PREVIEW = (MK.TEX_W // 2, MK.TEX_H // 2)              # the live preview while something changes; FULL half a second later (user 11-13: it looked soft)
+STROKE = (MK.TEX_W, MK.TEX_H)                           # the redraw while painting (the brush layers are 4x; the full size follows half a second later)
 FULL = (MK.TEX_W, MK.TEX_H)
-SIZES = (("1024 x 4096 (standard)", 1.0), ("2048 x 8192 (double: sharper edges, 4x the file size)", 2.0), ("512 x 2048 (half: a small file, softer)", 0.5))
+SIZES = (("2048 x 8192 (the starter markings' size, for the 8K lekku)", 2.0), ("1024 x 4096 (half: a quarter of the file size, softer)", 1.0),   # 1.2.0: 2x first (default)
+         ("4096 x 16384 (double again: the sharpest, 4x the default's file size, ~90 MB)", 4.0), ("512 x 2048 (a quarter: a small file, soft)", 0.5))
 HINT = "#9aa1ad"
 
 
@@ -39,23 +41,75 @@ class _Worker(QObject):
         threading.Thread(target=run, daemon=True).start()
 
 
-class Num(QWidget):
-    """label + slider + number box (floats)"""
-    changed = Signal(float)
+TOOLS = (("pencil", "\u270e Pencil", "Paint on the lekku with the left button (with Negative: paint what cuts the layers below the hand painting)"),
+         ("eraser", "\u232b Eraser", "Remove hand painting: the paint and the negative strokes"),
+         ("line", "\u2571 Line", "Drag from start to end: a straight line (the dashed preview is painted when you let go)"),
+         ("arc", "\u25e0 Arc", "Drag from start to end, then move the mouse to bend it and click to paint it (Esc or right click cancels)"),
+         ("fill", "\u25a7 Fill", "Click inside an area: it is filled up to the drawn lines (Fill options below)"))
+PAINTING = ("pencil", "eraser", "line", "arc")
 
-    def __init__(self, lo, hi, step, value, decimals=1, tip=""):
-        super().__init__(); h = QHBoxLayout(self); h.setContentsMargins(0, 0, 0, 0); self.step = step
-        self.s = QSlider(Qt.Horizontal); self.s.setRange(int(round(lo / step)), int(round(hi / step)))
+
+class LayerUndo:
+    """undo / redo for the hand painting (11-24): per operation the 256 x 256 tiles of both layers it changed, as they were (a stroke on a 4096 x 16384 layer
+    keeps a few tiles, not the layer)"""
+    T = 256; LIMIT = 1 << 30
+
+    def __init__(self): self.clear()
+
+    def clear(self): self.undo, self.redo, self.cur = [], [], None
+
+    def begin(self): self.cur = {}
+
+    def touch(self, layers, box):
+        """before changing `box` of the layers: keep its tiles' old contents (once per operation)"""
+        if self.cur is None or box is None: return
+        x0, y0, x1, y1 = box; T = self.T
+        for ty in range(y0 // T, (y1 - 1) // T + 1):
+            for tx in range(x0 // T, (x1 - 1) // T + 1):
+                if (ty, tx) not in self.cur: self.cur[(ty, tx)] = tuple(l[ty * T:(ty + 1) * T, tx * T:(tx + 1) * T].copy() for l in layers)
+
+    def end(self):
+        if self.cur: self.undo.append(self.cur); self.redo = []
+        self.cur = None
+        size = lambda e: sum(a.nbytes for t in e.values() for a in t)
+        while len(self.undo) > 1 and sum(size(e) for e in self.undo) > self.LIMIT: self.undo.pop(0)
+
+    def step(self, layers, redo=False):
+        """undo (or redo) one operation on the layers -> the boxes it changed, or None"""
+        src, dst = (self.redo, self.undo) if redo else (self.undo, self.redo)
+        if not src: return None
+        entry = src.pop(); back = {}; boxes = []; T = self.T
+        for (ty, tx), tiles in entry.items():
+            sl = np.s_[ty * T:(ty + 1) * T, tx * T:(tx + 1) * T]; back[(ty, tx)] = tuple(l[sl].copy() for l in layers)
+            for l, t in zip(layers, tiles): l[sl] = t
+            boxes.append((tx * T, ty * T, (tx + 1) * T, (ty + 1) * T))
+        dst.append(back); return boxes
+
+
+class Num(QWidget):
+    """label + slider + number box (floats; type a value and press Enter). log=True: the slider moves in equal ratios (fine control of small values: the
+    brush size, 11-24) and the box's arrows step by the value's own last digit"""
+    changed = Signal(float)
+    LOG_STEPS = 1000
+
+    def __init__(self, lo, hi, step, value, decimals=1, tip="", log=False):
+        super().__init__(); h = QHBoxLayout(self); h.setContentsMargins(0, 0, 0, 0); self.step = step; self.lo, self.hi, self.log = lo, hi, log
+        self.s = QSlider(Qt.Horizontal); self.s.setRange(*((0, self.LOG_STEPS) if log else (int(round(lo / step)), int(round(hi / step)))))
         self.b = QDoubleSpinBox(); self.b.setRange(lo, hi); self.b.setSingleStep(step); self.b.setDecimals(decimals); self.b.setFixedWidth(70); self.b.setKeyboardTracking(False)
+        if log: self.b.setStepType(QDoubleSpinBox.StepType.AdaptiveDecimalStepType)
         h.addWidget(self.s, 1); h.addWidget(self.b); self.setToolTip(tip); self.set(value)
-        self.s.valueChanged.connect(lambda v: self._from(v * self.step)); self.b.valueChanged.connect(self._from)
+        self.s.valueChanged.connect(lambda v: self._from(round(self._val(v), decimals))); self.b.valueChanged.connect(self._from)
+
+    def _val(self, k): return self.lo * (self.hi / self.lo) ** (k / self.LOG_STEPS) if self.log else k * self.step
+
+    def _pos(self, v): return int(round(np.log(max(v, self.lo) / self.lo) / np.log(self.hi / self.lo) * self.LOG_STEPS)) if self.log else int(round(v / self.step))
 
     def _from(self, v):
-        self.set(v); self.changed.emit(float(v))
+        self.set(v); self.changed.emit(float(self.b.value()))
 
     def set(self, v):
         for w in (self.s, self.b): w.blockSignals(True)
-        self.s.setValue(int(round(v / self.step))); self.b.setValue(v)
+        self.s.setValue(self._pos(v)); self.b.setValue(v)
         for w in (self.s, self.b): w.blockSignals(False)
 
     def value(self): return float(self.b.value())
@@ -71,17 +125,20 @@ def _btn(text, tip="", slot=None, w=None):
 class MarkingsWindow(QMainWindow):
     def __init__(self, owner):
         super().__init__(owner); self.owner = owner; self.setWindowTitle("Twi'lek Skin Studio - " + TITLE); self.resize(1400, 900)
-        self.regions = []; self.picture = None; self.paint = None; self.erase = None; self.pic_path = None
+        self.regions = [MK.brush_region()]; self.picture = None; self.paint = None; self.erase = None; self.pic_path = None
         self.layer = None; self.sex = None; self.style = None; self.arm = None; self.last_uv = None; self.colour = QColor(40, 30, 60); self.opacity = 1.0
         self.design_path = None; self._lekku_tex = {}; self._loading = False
         self.preview_timer = QTimer(self, singleShot=True, interval=60); self.preview_timer.timeout.connect(lambda: self.update_preview(False))
         self.full_timer = QTimer(self, singleShot=True, interval=500); self.full_timer.timeout.connect(lambda: self.update_preview(True)); self._preset_full = None; self._preset_full_size = None
-        self.stroke_timer = QTimer(self, singleShot=True, interval=40); self.stroke_timer.timeout.connect(lambda: self.update_preview(False))   # brush: redraw at most every 40 ms
-        self.last_pt = None
+        self.stroke_timer = QTimer(self, singleShot=True, interval=40); self.stroke_timer.timeout.connect(lambda: self.stroke_redraw())   # brush: redraw at most every 40 ms
+        self.last_pt = None; self.last_hit = None
+        self.tool = None; self._last_tool = "pencil"; self.undo = LayerUndo(); self._in_op = False; self._filled = False; self._fill_regions_key = None; self._fill_regions = None
         split = QSplitter(); self.setCentralWidget(split)
         left = QWidget(); lv = QVBoxLayout(left); lv.setContentsMargins(6, 6, 6, 6)
-        sc = QScrollArea(); sc.setWidgetResizable(True); sc.setWidget(left); sc.setFrameShape(QFrame.NoFrame); sc.setMinimumWidth(470); sc.setMaximumWidth(600)
+        sc = QScrollArea(); sc.setWidgetResizable(True); sc.setWidget(left); sc.setFrameShape(QFrame.NoFrame); sc.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self._build_left(lv)
+        need = left.sizeHint().width() + sc.verticalScrollBar().sizeHint().width() + 6          # never narrower than its contents (buttons were cut off, 11-24)
+        sc.setMinimumWidth(max(470, need)); self._left_w = max(470, need)
         right = QWidget(); rv = QVBoxLayout(right); rv.setContentsMargins(0, 6, 6, 6)
         self.view = G.SkinView(); self.view.paint_part = "marks"; self.view.reset_on_double_click = False; rv.addWidget(self.view, 1); self.preset_layers = []
         if getattr(owner, "preset_look", None) is not None: self.view.tex_filter = owner.preset_filter; self.view.set_tone((1.0, 1.0, 1.0))
@@ -90,21 +147,105 @@ class MarkingsWindow(QMainWindow):
         vb = QHBoxLayout(); rv.addLayout(vb)
         for name, args in (("Back", (180, 10, 1.0)), ("Left side", (90, 6, 1.0)), ("Right side", (-90, 6, 1.0)), ("Front", (0, 6, 1.0)), ("Roots", (160, 40, 0.55, (0, -4, 2))), ("Tips", (180, 0, 0.8, (0, -6, -30)))):
             vb.addWidget(_btn(name, slot=(lambda a: lambda: self.view.view(*a))(args)))
-        vb.addWidget(_btn("Reset", slot=self.view.reset_view))
+        vb.addWidget(_btn("Turn ↺", "Turn the picture a quarter anticlockwise (a lekku can lie across the view). Ctrl + right drag turns it freely", lambda: self.view.turn(90)))
+        vb.addWidget(_btn("Turn ↻", "Turn the picture a quarter clockwise. Ctrl + right drag turns it freely", lambda: self.view.turn(-90)))
+        vb.addWidget(_btn("Reset", "The whole head, upright", slot=self.view.reset_view))
         row = QHBoxLayout(); rv.addLayout(row)
         self.cb_head = QCheckBox("Head"); self.cb_head.setChecked(True); self.cb_head.toggled.connect(lambda on: self.view.set_visible("head", on))
         self.cb_marks = QCheckBox("Marking"); self.cb_marks.setChecked(True); self.cb_marks.toggled.connect(lambda on: self.view.set_visible("marks", on))
         self.cb_flat = QCheckBox("Unlit"); self.cb_flat.toggled.connect(self.view.set_flat)
         for w in (self.cb_head, self.cb_marks, self.cb_flat): row.addWidget(w)
         row.addStretch(1)
-        self.status = QLabel("Left click = the current tool, right drag = turn, middle drag = move, wheel = zoom."); self.status.setStyleSheet("color:" + HINT); self.status.setWordWrap(True); rv.addWidget(self.status)
+        self.work = QLabel(""); self.work.setStyleSheet("color:#e0b050"); row.addWidget(self.work)       # what the background is still sharpening (11-24)
+        self.status = QLabel("Left click = the current tool (Tools, right), right drag = turn, Ctrl + right drag = turn the picture, middle drag = move, wheel = zoom."); self.status.setStyleSheet("color:" + HINT); self.status.setWordWrap(True); rv.addWidget(self.status)
         from PySide6.QtWidgets import QProgressBar
         self.busy = QProgressBar(); self.busy.setRange(0, 0); self.busy.setTextVisible(False); self.busy.setFixedHeight(8); self.busy.hide(); rv.addWidget(self.busy)   # moves while a style is laid out
-        self._loading_style = None; self._pending_style = False; self._base = None; self._base_key = None; self._setup = None; self._setup_key = None
-        self._lnorm = None; self._relief_key = None
-        split.addWidget(sc); split.addWidget(right); split.setStretchFactor(1, 1)
+        self._loading_style = None; self._pending_style = False; self._base = None; self._base_key = None; self._bases = {}; self._bviews = {}; self._rgba = None; self._bg_key = None; self._setup = None; self._setup_key = None
+        self._lnorm = None; self._relief_key = None; self._relief_bg = None; self._relief_want = None
+        split.addWidget(sc); split.addWidget(right); split.addWidget(self._build_tools()); split.setStretchFactor(1, 1); split.setChildrenCollapsible(False)
+        scr = QApplication.primaryScreen().availableGeometry() if QApplication.primaryScreen() else None
+        ww = self._left_w + 260 + 900; hh = 950
+        if scr is not None: ww, hh = min(ww, scr.width() - 40), min(hh, scr.height() - 60)
+        self.resize(ww, hh); split.setSizes([self._left_w, max(400, ww - self._left_w - 260), 260])
         self.view.paint_mode = True                                               # left = tool (pick / brush), right = turn, middle = move: the whole time
-        self.fill_styles(); self.select_region(-1); self.preset_changed()
+        for seq, fn in (("Space", self.toggle_tool), ("[", lambda: self.step_size(True)), ("]", lambda: self.step_size(False)), ("Ctrl+Z", self.undo_edit),
+                        ("Ctrl+Y", lambda: self.undo_edit(True)), ("Ctrl+Shift+Z", lambda: self.undo_edit(True)), ("Escape", self.view.cancel_shape),
+                        ("M", lambda: (self.t_mirror.toggle(), self.say("Paint both sides: " + ("on" if self.t_mirror.isChecked() else "off"))))):
+            QShortcut(QKeySequence(seq), self).activated.connect(fn)
+        self.refresh_list(); self.fill_styles(); self.select_region(-1); self.preset_changed()
+
+    # ------------------------------------------------------------------ the tools panel (right of the view, 11-24)
+    def _build_tools(self):
+        w = QWidget(); v = QVBoxLayout(w); v.setContentsMargins(6, 6, 6, 6); w.setFixedWidth(260)
+        t = QLabel("Tools"); t.setStyleSheet("font-weight: bold;"); v.addWidget(t)
+        grid = QGridLayout(); grid.setSpacing(4); v.addLayout(grid); self.tool_btns = {}
+        for i, (key, text, tip) in enumerate(TOOLS):
+            b = QToolButton(); b.setText(text); b.setCheckable(True); b.setToolTip(tip); b.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed); b.setMinimumHeight(28)
+            b.clicked.connect(lambda on, k=key: self.select_tool(k if on else None)); grid.addWidget(b, i // 2, i % 2); self.tool_btns[key] = b
+        self.t_neg = QCheckBox("Negative (cuts the layers below)")
+        self.t_neg.setToolTip("Pencil, line, arc and fill paint NEGATIVE strokes: they remove the regions and picture below the hand painting in the region list")
+        v.addWidget(self.t_neg)
+        g = QGroupBox("Brush"); f = QVBoxLayout(g)
+        self.b_size = Num(0.01, 6.0, 0.01, 1.0, 2, "Brush radius (units). Type a value in the box and press Enter; 0.01 is about one texel of a 4x export. [ = bigger, ] = smaller", log=True)
+        self.b_size.changed.connect(lambda _: self._ring_size())
+        self.b_hard = Num(0.0, 1.0, 0.05, 0.5, 2, "Brush edge: 0 = soft, 1 = hard (no soft rim)")
+        f.addWidget(QLabel("Size")); f.addWidget(self.b_size); f.addWidget(QLabel("Hardness")); f.addWidget(self.b_hard); v.addWidget(g)
+        g = QGroupBox("Fill"); f = QVBoxLayout(g)
+        self.f_with = QComboBox(); self.f_with.addItems(["Fills with paint (negative when ticked)", "Fills with paint", "Fills with negative", "Clears it (removes both)"])
+        self.f_with.setToolTip("The fill takes the area of the same kind as the clicked spot (empty, paint or negative) and turns it into this: e.g. click a "
+                               "negative area with 'Fills with paint' to repaint it")
+        self.f_src = QComboBox(); self.f_src.addItems(["Use Hand Painting Layers", "Use all visible layers"])
+        self.f_src.setToolTip("Filling an empty area: what counts as a border - the drawn strokes, or also the regions and the picture as shown")
+        self.f_thr = Num(0.05, 0.95, 0.05, 0.5, 2, "How solid a stroke must be to stop the fill (lower = soft edges stop it too)")
+        self.f_grow = Num(0.0, 4.0, 1.0, 1.0, 0, "Texels the fill reaches under the borders' soft edges (no gap along the lines)")
+        f.addWidget(self.f_with); f.addWidget(self.f_src); f.addWidget(QLabel("Border strength")); f.addWidget(self.f_thr); f.addWidget(QLabel("Reach under edges (texels)")); f.addWidget(self.f_grow); v.addWidget(g)
+        g = QGroupBox("Mirror"); f = QGridLayout(g)
+        self.t_mirror = QCheckBox("Paint both sides"); self.t_mirror.setToolTip("Every pencil, eraser, line, arc and fill step is also done at the same place on the "
+                                                                                 "other side: the other lekku, and the scalp mirrored about its middle (M)")
+        f.addWidget(self.t_mirror, 0, 0, 1, 2)
+        f.addWidget(_btn("Left \u2192 Right", "Copy the hand painting of the left side (the character's left lekku and the left half of the scalp) over the right side", lambda: self.mirror_copy(True)), 1, 0)
+        f.addWidget(_btn("Right \u2192 Left", "Copy the right side's hand painting over the left side", lambda: self.mirror_copy(False)), 1, 1); v.addWidget(g)
+        g = QGroupBox("Edit"); f = QGridLayout(g)
+        self.u_btn = _btn("Undo", "Undo the last painting step (Ctrl+Z)", lambda: self.undo_edit()); self.r_btn = _btn("Redo", "Ctrl+Y", lambda: self.undo_edit(True))
+        f.addWidget(self.u_btn, 0, 0); f.addWidget(self.r_btn, 0, 1); f.addWidget(_btn("Clear painting", "Remove all hand painting (undo brings it back)", self.clear_brush), 1, 0, 1, 2); v.addWidget(g)
+        self.t_showneg = QCheckBox("Show negative strokes"); self.t_showneg.setToolTip("Draws the negative strokes in the opposite of the preview colour (white when that is too close)")
+        self.t_showneg.toggled.connect(lambda _: self.update_preview(True)); v.addWidget(self.t_showneg)
+        n = QLabel("Space: tool off / back on\n[ ]: brush bigger / smaller\nM: paint both sides on / off\nCtrl+Z / Ctrl+Y: undo / redo\nEsc: cancel a line or arc"); n.setStyleSheet("color:" + HINT); v.addWidget(n)
+        v.addStretch(1); self._undo_btns(); return w
+
+    def select_tool(self, key):
+        self.tool = key; self.arm = None
+        for k, b in self.tool_btns.items(): b.setChecked(k == key)
+        if key: self._last_tool = key
+        self.view.shape_tool = key if key in ("line", "arc") else None; self.view.cancel_shape(); self._ring_size()
+        self.say({None: "No tool: a left click tells where it is on the lekku (and answers the Pick buttons). Space brings the last tool back.",
+                  "pencil": "Pencil: paint with the left button." + ("  Negative is on: the strokes cut the layers below." if self.t_neg.isChecked() else ""),
+                  "eraser": "Eraser: removes hand painting (paint and negative strokes).",
+                  "line": "Line: drag from the start to the end; it is painted when you let go.",
+                  "arc": "Arc: drag from the start to the end, let go, move the mouse to bend it, click to paint (Esc cancels).",
+                  "fill": "Fill: click inside an area enclosed by drawn lines (an open area fills the whole piece: Ctrl+Z)."}[key])
+
+    def toggle_tool(self): self.select_tool(None if self.tool else self._last_tool)
+
+    def _ring_size(self): self.view.brush_units = self.b_size.value() if self.tool in PAINTING else 0.25
+
+    def step_size(self, up):
+        v = self.b_size.value(); v = max(v * 1.25, v + 0.01) if up else min(v / 1.25, v - 0.01)
+        self.b_size.set(round(min(6.0, max(0.01, v)), 2)); self._ring_size(); self.say("Brush size %.2f" % self.b_size.value())
+
+    def _undo_btns(self):
+        if hasattr(self, "u_btn"): self.u_btn.setEnabled(bool(self.undo.undo)); self.r_btn.setEnabled(bool(self.undo.redo))
+
+    def undo_edit(self, redo=False):
+        if self._in_op or self.paint is None: return
+        boxes = self.undo.step((self.paint, self.erase), redo)
+        if not boxes: self.say("Nothing to redo." if redo else "Nothing to undo."); return
+        for b in boxes: self._dirty(b)
+        self._undo_btns(); self.stroke_redraw(final=True); self.say("Redone." if redo else "Undone.")
+
+    def _ensure_layers(self):
+        if self.paint is None: self.paint = np.zeros((MK.LAYER_H, MK.LAYER_W), np.uint8)
+        if self.erase is None: self.erase = np.zeros((MK.LAYER_H, MK.LAYER_W), np.uint8)
 
     # ------------------------------------------------------------------ the left panel
     def _build_left(self, lv):
@@ -137,9 +278,13 @@ class MarkingsWindow(QMainWindow):
         r.addWidget(_btn("+ Lekku band", "A band along the lekku: click where it starts and ends", lambda: self.add_region("lekku")))
         r.addWidget(_btn("+ Scalp", "The scalp from the lekku roots up", lambda: self.add_region("scalp")))
         r.addWidget(_btn("Copy", "Duplicate the selected region", self.dup_region)); r.addWidget(_btn("Delete", "", self.del_region))
-        r.addWidget(_btn("▲", "Earlier (regions apply top to bottom: a Cut removes what is above it)", lambda: self.move_region(-1), 30)); r.addWidget(_btn("▼", "Later", lambda: self.move_region(1), 30))
+        r.addWidget(_btn("▲", "Up: drawn over the entries below it (the list is drawn bottom to top: a Cut removes what is below it)", lambda: self.move_region(True), 30))
+        r.addWidget(_btn("▼", "Down: under the entries above it", lambda: self.move_region(False), 30))
         self.list = QListWidget(); self.list.setMinimumHeight(110); self.list.setMaximumHeight(170); v.addWidget(self.list)
-        self.list.currentRowChanged.connect(self.select_region); self.list.itemChanged.connect(self.item_checked)
+        self.list.currentRowChanged.connect(lambda row: self.select_region(self._ridx(row))); self.list.itemChanged.connect(self.item_checked)
+        self.brush_note = QLabel("The hand painting (Tools, right of the view). Regions above it in the list are drawn over it; its negative strokes cut what is "
+                                 "below it. Untick it to hide it.")
+        self.brush_note.setWordWrap(True); self.brush_note.setStyleSheet("color:" + HINT); self.brush_note.hide(); v.addWidget(self.brush_note)
         r = QHBoxLayout(); v.addLayout(r); r.addWidget(QLabel("Quick start:")); self.quick = QComboBox()
         for name in ("(choose)", "Painted tips", "Root bands", "Freckles", "Two-tone (left lekku)", "Stripe down the back", "Rings", "Scalp blush", "Creases"): self.quick.addItem(name)
         self.quick.activated.connect(self.quick_start); r.addWidget(self.quick, 1)
@@ -182,16 +327,10 @@ class MarkingsWindow(QMainWindow):
         self.e_wlen = Num(1.0, 30.0, 0.5, 6.0, 1, "Wavy edges: the length of one wave (units)"); self._row("wave_len", "Wave length", self.e_wlen); self.e_wlen.changed.connect(lambda x: self.set_param("wave_len", x))
         self.e_strength = Num(0.0, 1.0, 0.05, 1.0, 2, "How opaque the region is in the marking"); self._row("strength", "Strength", self.e_strength); self.e_strength.changed.connect(lambda x: self.set_param("strength", x))
         lv.addWidget(g)
-        # brush
-        g = QGroupBox("Brush (on the 3D lekku)"); f = QGridLayout(g)
-        self.b_mode = QComboBox(); self.b_mode.addItems(["Off (left click picks)", "Paint", "Erase"]); self.b_mode.currentIndexChanged.connect(self.brush_mode)
-        self.b_size = Num(0.2, 6.0, 0.1, 1.0, 1, "Brush radius (units)"); self.b_size.changed.connect(lambda v: setattr(self.view, "brush_units", v) if self.brushing() else None)
-        self.b_hard = Num(0.0, 0.95, 0.05, 0.5, 2, "Brush edge: 0 = soft, 0.95 = hard")
-        f.addWidget(self.b_mode, 0, 0, 1, 2); f.addWidget(_btn("Clear brush", "Remove everything painted and erased with the brush", self.clear_brush), 0, 2)
-        f.addWidget(QLabel("Size"), 1, 0); f.addWidget(self.b_size, 1, 1, 1, 2); f.addWidget(QLabel("Hardness"), 2, 0); f.addWidget(self.b_hard, 2, 1, 1, 2); lv.addWidget(g)
         # picture
         g = QGroupBox("Picture (painted in another program)"); f = QGridLayout(g)
-        self.p_use = QComboBox(); self.p_use.addItems(["Shape: alpha if it has one, else brightness", "Shape: alpha channel", "Shape: brightness (white = marking)"])
+        self.p_use = QComboBox(); self.p_use.addItems(["Shape: automatic (alpha, a painted guide, or brightness)", "Shape: alpha channel", "Shape: brightness (white = marking)",
+                             "Shape: painted over the painting guide (any colour but its own)"])
         self.p_inv = QCheckBox("Invert"); self.p_info = QLabel("No picture."); self.p_info.setWordWrap(True); self.p_info.setStyleSheet("color:" + HINT)
         f.addWidget(_btn("Import picture…", "A PNG / DDS / TGA / JPG in the markings layout (1024 x 4096; left half = left lekku, scalp on top). Existing markings (.dds) open too.", self.import_picture), 0, 0)
         f.addWidget(_btn("Remove", "", self.remove_picture), 0, 1); f.addWidget(_btn("Save painting guide…", "Saves this style's layout (and the current marking) as a PNG to paint over in another program", self.save_guide), 0, 2)
@@ -342,19 +481,46 @@ class MarkingsWindow(QMainWindow):
         self.preview_timer.start()
 
     def full_size(self):
-        sc = max(1.0, self.x_size.currentData() or 1.0) if hasattr(self, "x_size") else 1.0        # 'double' previews at 2048 x 8192
-        return (int(MK.TEX_W * sc), int(MK.TEX_H * sc))
+        """the sharp preview = the export size (quadruple: 4096 x 16384 when the GPU takes it; with a preset's layers shown at most double)"""
+        sc = max(1.0, self.x_size.currentData() or 1.0) if hasattr(self, "x_size") else 1.0
+        lim = getattr(self.view, "max_texture", 16384) / MK.TEX_H
+        if self.preset_layers and self.pr_show.isChecked(): lim = min(lim, 2.0)
+        sc = max(1.0, min(sc, 2.0 ** int(np.log2(max(lim, 1.0))))); return (int(MK.TEX_W * sc), int(MK.TEX_H * sc))
 
-    def update_preview(self, full=True):
-        size = self.full_size() if full else PREVIEW
-        if not full: self.full_timer.start()                                       # the sharp version once things settle
+    def stroke_redraw(self, final=False):
+        """the redraw while painting: at the full size when that preview is up to date (only the painted part is redone and uploaded), else at STROKE"""
+        if self._rgba is not None and self._rgba[0][0] == self.full_size(): self.update_preview(True, stroke=not final)
+        else: self.update_preview(False, stroke=True)
+
+    def update_preview(self, full=True, stroke=False, settle=True):
+        size = self.full_size() if full else (STROKE if stroke else PREVIEW)
+        if not full and settle: self.full_timer.start()                            # the sharp version once things settle
         key = (size, repr(self.regions), id(self.picture))
-        if self._base_key != key:                                                  # the regions (+ picture): the slow part, redone only when they change
-            self._base = MK.compose(self.regions, *size, picture=self.picture); self._base_key = key
+        if full and key not in self._bases and size[0] > STROKE[0]:              # double / quadruple: the regions are laid out in the background (4x: ~2.5 s),
+            if self._bg_key != key:                                                # the smaller preview stays until then
+                self._bg_key = key; regions, pic = copy.deepcopy(self.regions), self.picture
+                w = _Worker(self); self._bg_worker = w
+                w.done.connect(lambda res, k=key: self._base_ready(k, res)); w.failed.connect(lambda t: (setattr(self, "_bg_key", None), self._show_work(), self.say("Preview: " + t)))
+                w.start(lambda: MK.compose_split(regions, *size, picture=pic)); self._show_work()
+            if self._base_key is None or self._base_key[1:] != key[1:]: self.update_preview(False, settle=False)
+            return
+        if self._base_key != key:                                                  # the regions (+ picture): the slow part, redone only when they change (kept per size:
+            if key not in self._bases:                                             # painting redraws at STROKE, then at the full size)
+                self._bases = {k: v for k, v in self._bases.items() if k[1:] == key[1:]}; self._bases[key] = MK.compose_split(self.regions, *size, picture=self.picture)
+            self._base = self._bases[key]; self._base_key = key
         self.update_relief(size)
-        m = self._base
-        if self.paint is not None: m = np.maximum(m, MK._fit(self.paint, *size))
-        if self.erase is not None: m = m * (1.0 - MK._fit(self.erase, *size))
+        pv, ev, boxes, fresh = self._brush_view(size)
+        c = self.colour; rk = (size, self._base_key, c.rgba(), float(self.opacity), id(self.paint), id(self.erase), self.t_showneg.isChecked())
+        if not (self.preset_layers and self.pr_show.isChecked()) and self._rgba is not None and self._rgba[0] == rk and not fresh:
+            rgba = self._rgba[1]                                                   # the same picture but for the strokes since: redo and upload only their box
+            if boxes:
+                x0, y0 = min(b[0] for b in boxes), min(b[1] for b in boxes); x1, y1 = max(b[2] for b in boxes), max(b[3] for b in boxes)
+                rgba[y0:y1, x0:x1] = self._rgba_part(pv, ev, (x0, y0, x1, y1))
+                self.view.update_region("marks.diffuse", rgba, (x0, y0, x1, y1), mips=not stroke)
+            elif not stroke: self.view.update_region("marks.diffuse", rgba, None, mips=True)
+            return
+        self._rgba = None
+        m = MK.mix(self._base, pv, ev)
         layers = self.preset_layers
         if layers and full:
             if self._preset_full is None or self._preset_full_size != size:
@@ -365,62 +531,151 @@ class MarkingsWindow(QMainWindow):
             if rep_ in lay: col, cov = lay[rep_][1], m * lay[rep_][4]                                   # in that layer's colour and opacity
             else: col, cov = np.array([self.colour.redF(), self.colour.greenF(), self.colour.blueF()], np.float32), m * self.opacity
             self.view.set_texture("marks.diffuse", P.composite_marks(layers, cov, col, rep_ if rep_ in lay else None, size=size)); return
-        c = self.colour; rgba = np.empty(m.shape + (4,), np.uint8); rgba[..., 0], rgba[..., 1], rgba[..., 2] = c.red(), c.green(), c.blue()
-        rgba[..., 3] = np.clip(m * self.opacity * 255.0 + 0.5, 0, 255).astype(np.uint8); self.view.set_texture("marks.diffuse", rgba)
+        rgba = self._rgba_part(pv, ev, None, m); self.view.set_texture("marks.diffuse", rgba); self._rgba = (rk, rgba)
+
+    def _base_ready(self, key, base):
+        if self._bg_key == key: self._bg_key = None
+        self._show_work()
+        if key[1:] != (repr(self.regions), id(self.picture)): return                 # the regions changed meanwhile: a newer layout follows
+        self._bases = {k: v for k, v in self._bases.items() if k[1:] == key[1:]}; self._bases[key] = base
+        if key[0] == self.full_size(): self.update_preview(True)
+
+    def _rgba_part(self, pv, ev, box=None, m=None):
+        """the preview texture (or a box of it): the preview colour with the marking as alpha; 'Show negative strokes' draws the hand painting's negative
+        strokes over it in the opposite colour"""
+        if m is None: m = MK.mix(self._base, pv, ev, box)
+        a = np.clip(m * self.opacity, 0.0, 1.0); c = self.colour
+        rgba = np.empty(m.shape + (4,), np.uint8); rgba[..., 0], rgba[..., 1], rgba[..., 2] = c.red(), c.green(), c.blue()
+        if self.t_showneg.isChecked() and ev is not None and self._base[3]:
+            n = ev if box is None else ev[box[1]:box[3], box[0]:box[2]]; idx = n > 0.004
+            if idx.any():
+                nn = n[idx] * 0.85; aa = a[idx]; out = aa + nn * (1.0 - aa); wgt = (nn * (1.0 - aa) / np.maximum(out, 1e-6))[:, None]
+                col = np.array([c.red(), c.green(), c.blue()], np.float32)
+                rgb = rgba[..., :3]; rgb[idx] = np.clip(col * (1.0 - wgt) + self._neg_colour() * wgt + 0.5, 0, 255).astype(np.uint8); a[idx] = out
+        rgba[..., 3] = np.clip(a * 255.0 + 0.5, 0, 255).astype(np.uint8); return rgba
+
+    def _neg_colour(self):
+        c = np.array([self.colour.red(), self.colour.green(), self.colour.blue()], np.float32); o = 255.0 - c
+        if np.abs(o - c).sum() < 150: o = np.full(3, 255.0 if c.mean() < 128 else 0.0, np.float32)     # mid grey: its opposite is the same grey
+        return o
+
+    def _brush_view(self, size):
+        """the 4x brush / eraser layers at the preview size, kept per size and redone only where strokes changed them since (a whole 4096 x 16384
+        reduction per redraw is too slow while painting) -> (paint, erase: float [0, 1] or None, boxes redone at this size, fresh: a layer was redone whole)"""
+        out = []; boxes = []; fresh = False
+        for nm in ("paint", "erase"):
+            src = getattr(self, nm)
+            if src is None: out.append(None); continue
+            c = self._bviews.get((nm, size))
+            if c is None or c[0] is not src: c = [src, MK._fit(src, *size), []]; self._bviews[(nm, size)] = c; fresh = True
+            else:
+                fy, fx = src.shape[0] // size[1], src.shape[1] // size[0]
+                for x0, y0, x1, y1 in c[2]:
+                    b = (x0 // fx, y0 // fy, min(size[0], -(-x1 // fx)), min(size[1], -(-y1 // fy))); c[1][b[1]:b[3], b[0]:b[2]] = MK._fit(src, *size, box=b); boxes.append(b)
+            c[2] = []; out.append(c[1])
+        return out[0], out[1], boxes, fresh
+
+    def _dirty(self, box):
+        if box is None: return
+        for c in self._bviews.values(): c[2].append(box)
 
     def update_relief(self, size):
-        """the marking layer's normal map in the view: the layers' own, or with the crease regions' relief on top (as the in-game script does with _Normal)"""
-        key = (size, repr([r for r in self.regions if r["fill"] == "creases" or r["op"] == "cut"]), self.sex, self.x_relief.isChecked())
-        if self._relief_key == key or self.layer is None: return
-        self._relief_key = key; h = MK.compose_height(self.regions, *size) if self.x_relief.isChecked() else None
-        base = MK.layer_normal_rgba(self.owner.cfg, self.sex, size, self.setup()) if h is not None else None
-        if base is None: self.view.set_texture("marks.msn", self._lnorm); return
-        self.view.set_texture("marks.msn", LCR.add_relief(base, h)[..., :3])
+        """the marking layer's normal map in the view: the layers' own, or with the crease regions' relief on top (as the in-game script does with _Normal).
+        Above STROKE size it is made in the background (4x: ~2 s; it froze the window on every crease change, 11-24); the smaller relief stays meanwhile"""
+        if self.layer is None: return
+        on = self.x_relief.isChecked()
+        key = (size, repr([r for r in self.regions if r.get("fill") == "creases" or r.get("op") == "cut" or r.get("kind") == MK.BRUSH]), self.sex, on); self._relief_want = key
+        if self._relief_key == key: return
+        has = on and any(r.get("on", True) and r.get("fill") == "creases" and r.get("op") == "add" and r.get("kind") == "lekku" for r in self.regions)   # (scalp: none)
+        if has and size[0] > STROKE[0]:
+            if self._relief_bg != key:
+                self._relief_bg = key; regions, cfg, sex, setup = copy.deepcopy(self.regions), self.owner.cfg, self.sex, self.setup()
+                w = _Worker(self); self._relief_worker = w
+                w.done.connect(lambda tex, k=key: self._relief_ready(k, tex)); w.failed.connect(lambda t, k=key: self._relief_ready(k, None, t))
+                w.start(lambda: self._relief_tex(regions, size, cfg, sex, setup)); self._show_work()
+            return
+        self._relief_key = key; tex = self._relief_tex(self.regions, size, self.owner.cfg, self.sex, self.setup()) if has else None
+        self.view.set_texture("marks.msn", self._lnorm if tex is None else tex)
+
+    @staticmethod
+    def _relief_tex(regions, size, cfg, sex, setup):
+        """the layer normal map with the crease relief (RGB uint8 at size), or None (no crease region / no layer normal)"""
+        h = MK.compose_height(regions, *size)
+        if h is None: return None
+        base = MK.layer_normal_rgba(cfg, sex, size, setup)
+        return None if base is None else LCR.add_relief(base, h)[..., :3]
+
+    def _relief_ready(self, key, tex, error=None):
+        if self._relief_bg == key: self._relief_bg = None
+        self._show_work()
+        if error: self.say("Crease relief: " + error); return
+        if key != self._relief_want: return                                     # settings changed meanwhile: a newer relief follows
+        self._relief_key = key; self.view.set_texture("marks.msn", self._lnorm if tex is None else tex)
+
+    def _show_work(self):
+        """the status line's note while the sharp (2x / 4x) preview is still being made in the background"""
+        parts = (["pattern"] if self._bg_key is not None else []) + (["crease relief"] if self._relief_bg is not None else [])
+        self.work.setText("Sharpening the %dx preview: %s ..." % (max(1, self.full_size()[0] // MK.TEX_W), " + ".join(parts)) if parts else "")
 
     def say(self, text): self.status.setText(text)
 
     # ------------------------------------------------------------------ regions
+    def _ridx(self, row): return len(self.regions) - 1 - row if 0 <= row < len(self.regions) else -1     # the list shows the top layer first
+
+    def _row_of(self, i): return len(self.regions) - 1 - i if 0 <= i < len(self.regions) else -1
+
+    def _cur_idx(self): return self._ridx(self.list.currentRow())
+
+    def _brush_idx(self): return next((k for k, r in enumerate(self.regions) if r.get("kind") == MK.BRUSH), len(self.regions))
+
     def add_region(self, kind, **kw):
-        r = MK.new_region(kind, **kw); i = self.list.currentRow()
+        r = MK.new_region(kind, **kw); i = self._cur_idx()
         if kind == "lekku" and not kw:
             r.update(a0=20.0, a1=30.0)
-        self.regions.append(r); self.refresh_list(len(self.regions) - 1); self.preview_timer.start()
+        at = i + 1 if 0 <= i and self.regions[i].get("kind") != MK.BRUSH else self._brush_idx()   # above the selected region, else just under the hand painting
+        self.regions.insert(at, r); self.refresh_list(at); self.preview_timer.start()
         if kind == "lekku" and not kw: self.say("New band: press Pick next to From, click on the lekku where it starts; then Pick next to To.")
         return r
 
     def dup_region(self):
-        i = self.list.currentRow()
+        i = self._cur_idx()
         if i < 0: return
+        if self.regions[i].get("kind") == MK.BRUSH: self.say("There is one hand painting: it cannot be copied."); return
         self.regions.insert(i + 1, dict(self.regions[i])); self.refresh_list(i + 1); self.preview_timer.start()
 
     def del_region(self):
-        i = self.list.currentRow()
+        i = self._cur_idx()
         if i < 0: return
+        if self.regions[i].get("kind") == MK.BRUSH: self.say("The hand painting stays in the list: untick it to hide it, or use Clear painting (Tools)."); return
         del self.regions[i]; self.refresh_list(min(i, len(self.regions) - 1)); self.preview_timer.start()
 
-    def move_region(self, d):
-        i = self.list.currentRow(); j = i + d
+    def move_region(self, up):
+        i = self._cur_idx(); j = i + (1 if up else -1)
         if i < 0 or not (0 <= j < len(self.regions)): return
         self.regions[i], self.regions[j] = self.regions[j], self.regions[i]; self.refresh_list(j); self.preview_timer.start()
 
     def refresh_list(self, sel=None):
+        """sel: a region index (the list shows them top layer first)"""
         self.list.blockSignals(True); self.list.clear()
-        for r in self.regions:
-            it = QListWidgetItem(MK.describe(r)); it.setFlags(it.flags() | Qt.ItemIsUserCheckable); it.setCheckState(Qt.Checked if r.get("on", True) else Qt.Unchecked); self.list.addItem(it)
+        for r in reversed(self.regions):
+            it = QListWidgetItem(MK.describe(r)); it.setFlags(it.flags() | Qt.ItemIsUserCheckable); it.setCheckState(Qt.Checked if r.get("on", True) else Qt.Unchecked)
+            if r.get("kind") == MK.BRUSH: fnt = it.font(); fnt.setItalic(True); it.setFont(fnt)
+            self.list.addItem(it)
         self.list.blockSignals(False)
-        if sel is not None: self.list.setCurrentRow(sel); self.select_region(sel)
+        if sel is not None: self.list.setCurrentRow(self._row_of(sel)); self.select_region(sel)
 
     def item_checked(self, it):
-        i = self.list.row(it)
+        i = self._ridx(self.list.row(it))
         if 0 <= i < len(self.regions): self.regions[i]["on"] = it.checkState() == Qt.Checked; self.preview_timer.start()
 
     def cur(self):
-        i = self.list.currentRow(); return self.regions[i] if 0 <= i < len(self.regions) else None
+        i = self._cur_idx(); return self.regions[i] if 0 <= i < len(self.regions) else None
 
     def select_region(self, i):
         r = self.regions[i] if 0 <= i < len(self.regions) else None
-        self.editor.setVisible(r is not None)
-        if r is None: return
+        brush = r is not None and r.get("kind") == MK.BRUSH; self.brush_note.setVisible(brush)
+        self.editor.setVisible(r is not None and not brush)
+        if r is None or brush: return
         self._loading = True
         try:
             self.e_name.setText(r.get("name", "")); self.e_op.setCurrentIndex(0 if r["op"] == "add" else 1); self.e_side.setCurrentIndex(MK.SIDES.index(r["side"]))
@@ -447,11 +702,14 @@ class MarkingsWindow(QMainWindow):
         if r["fill"] in ("rings", "lines"): keys |= {"period", "duty"}
         if r["wave_amp"] > 0: keys.add("wave_len")
         self._show_rows(keys); self.e_a1.setEnabled(not r["to_tip"])
+        scalp = r["kind"] != "lekku"; it = self.e_fill.model().item(MK.FILLS.index("creases"))   # creases follow the lekku's rings: nothing on the scalp (11-24)
+        it.setEnabled(not scalp or r["fill"] == "creases"); it.setToolTip("Lekku bands only: the creases follow the lekku's rings" if scalp else "")
+        if scalp and r["fill"] == "creases": self.say("Creases only exist on the lekku: this scalp region draws nothing. Pick another fill, or use a lekku band.")
 
     def set_param(self, key, value):
         if self._loading: return
         r = self.cur()
-        if r is None: return
+        if r is None or r.get("kind") == MK.BRUSH: return
         r[key] = value
         if key in ("around", "fill", "wave_amp", "to_tip"): self.show_fields(r)
         it = self.list.currentItem()
@@ -466,7 +724,7 @@ class MarkingsWindow(QMainWindow):
     def crease_look(self, i):
         r = self.cur(); name = self.e_look.itemText(i)
         if r is None or name not in LCR.LOOKS: return
-        r.update(LCR.params(name)); r["c_look"] = name; self.select_region(self.list.currentRow()); self.preview_timer.start()
+        r.update(LCR.params(name)); r["c_look"] = name; self.select_region(self._cur_idx()); self.preview_timer.start()
 
     def quick_start(self, i):
         name = self.quick.itemText(i); self.quick.setCurrentIndex(0)
@@ -485,24 +743,19 @@ class MarkingsWindow(QMainWindow):
         self.say("Added '%s': select a region in the list to change it." % name)
 
     # ------------------------------------------------------------------ picking and the brush
-    def brushing(self): return self.b_mode.currentIndex() > 0
-
-    def brush_mode(self, i):
-        self.arm = None; self.view.brush_units = self.b_size.value() if i > 0 else 0.25
-        self.say(["Left click picks (with the Pick buttons).", "Brush: paint with the left button on the lekku.", "Eraser: erase with the left button on the lekku."][i])
-
     def arm_pick(self, what):
-        if self.cur() is None: return
+        if self.cur() is None or self.cur().get("kind") == MK.BRUSH: return
+        self.view.cancel_shape()
         self.arm = what; self.view.brush_units = 0.25
         self.say({"a0": "Click on the lekku where the band STARTS.", "a1": "Click on the lekku where the band ENDS.", "offset": "Click on the lekku where the stripe runs.",
                   "reach": "Click on the scalp where the region should reach up to."}[what])
 
     def on_hit(self, h):
-        part, tri, bary, point = h
+        part, tri, bary, point = h[:4]; spos = h[4] if len(h) > 4 else None; ppx = h[5] if len(h) > 5 else None
         if self.layer is None or part != "marks": return
         uv = MK.uv_at(self.layer, tri, bary); w = MK.where(uv)
         if self.arm:
-            what = self.arm; self.arm = None; self.view.brush_units = self.b_size.value() if self.brushing() else 0.25
+            what = self.arm; self.arm = None; self._ring_size()
             r = self.cur()
             if r is None: return
             if what in ("a0", "a1", "offset") and w[0] != "lekku":
@@ -516,33 +769,132 @@ class MarkingsWindow(QMainWindow):
                 else: r["reach"] = round(max(0.0, w[1]) * 4) / 4
             if what == "a0" and r["a0"] >= r["a1"]: r["a1"] = min(MK.A_END, r["a0"] + 4.0)                 # a start past the end moves the end along
             if what == "a1" and r["a1"] < r["a0"]: r["a0"], r["a1"] = r["a1"], r["a0"]
-            self.select_region(self.list.currentRow()); self.set_param("on", r.get("on", True))
+            self.select_region(self._cur_idx()); self.set_param("on", r.get("on", True))
             if what == "a0" and not r["to_tip"]: self.say("Start set (%.1f). Now press Pick next to To, or tick 'to the tip'." % r["a0"])
             return
-        if not self.brushing():
+        if self.tool is None:
             if w[0] == "lekku": self.say("%s lekku: %.1f units from the top of the head, %.1f units from the middle of the outer side." % ("Left" if w[1] < 0 else "Right", w[2], w[3]))
             else: self.say("Scalp: %.1f units above the lekku roots." % w[1])
             return
-        erase = self.b_mode.currentIndex() == 2
-        if self.paint is None: self.paint = np.zeros((MK.TEX_H, MK.TEX_W), np.uint8)
-        if self.erase is None: self.erase = np.zeros((MK.TEX_H, MK.TEX_W), np.uint8)
-        tgt, oth = (self.erase, self.paint) if erase else (self.paint, self.erase)
-        rad = MK.brush_px(self.layer, tri, self.b_size.value()); hard = self.b_hard.value()        # the same size on the head anywhere (local texel density)
-        pts = [uv]; pt = np.asarray(point, float)
-        if self.last_uv is not None:                                              # fill the gap from the last dab: the view sends hits about half a brush circle
-            d = np.hypot((uv[0] - self.last_uv[0]) * MK.TEX_W, (uv[1] - self.last_uv[1]) * MK.TEX_H)   # apart along the mouse path; not across the
-            near = self.last_pt is not None and np.linalg.norm(pt - self.last_pt) < 2.5 * self.b_size.value()   # silhouette, the other lekku or the hidden seam
-            if 0 < d < rad * 8 and near: n = int(d / max(1.0, rad / 3)); pts = [self.last_uv + (uv - self.last_uv) * (k + 1) / (n + 1) for k in range(n)] + [uv]
-        for p in pts: MK.stamp(tgt, p, rad, hard, 255, oth)
-        self.last_uv = uv; self.last_pt = pt
+        if self.tool == "fill":
+            if not self._filled: self._filled = True; self.fill_at(uv)                # one fill per click
+            return
+        self._ensure_layers()
+        if not self._in_op: self.undo.begin(); self._in_op = True
+        cur = (tri, uv, np.asarray(point, float), spos)
+        if self.last_hit is None: self._dab(None, cur)
+        else:
+            prev = self.last_hit
+            for nxt in self._walk(self.last_hit, cur):                                 # the way from the last hit along the surface, hit by hit
+                if nxt is None: prev = None; continue                                  # a real gap (silhouette, a cut in the picture): no line across it
+                self._dab(prev, nxt); prev = nxt
+        self.last_hit = cur
         if not self.stroke_timer.isActive(): self.stroke_timer.start()            # the redraw is the slow part: once per 40 ms, not per hit
 
+    def _dab(self, a, b):
+        """paint (or erase) round hit b, along the surface from hit a when given: measured on the lekku itself (MK.stamp3d), so the brush is the same on
+        every part of the layout - stretched, cut or not"""
+        p1 = b[2]; p0 = p1 if a is None else a[2]
+        kw = dict(target=1 if self.t_neg.isChecked() else 0, erase=self.tool == "eraser", on_box=lambda bx: self.undo.touch((self.paint, self.erase), bx))
+        self._dirty(MK.stamp3d(self.layer, (self.paint, self.erase), p0, p1, self.b_size.value(), self.b_hard.value(), **kw))
+        if self.t_mirror.isChecked():                                                        # the mirrored spots on the lekku, painted by the same 3D brush
+            m1 = MK.mirror_point3d(self.layer, p1, b[1])                                     # (fill and the copy buttons: MK.mirror_texels, the same rule)
+            if m1 is None: return
+            m0 = m1 if a is None else MK.mirror_point3d(self.layer, p0, a[1])
+            if m0 is None or np.linalg.norm(m1 - m0) > 3.0 * np.linalg.norm(p1 - p0) + 0.25: m0 = m1      # (+0.25, 11-24: where the two sides differ
+                                                                                                       # ~0.4 units the mirror slides over the facets in
+                                                                                                       # 0.1-0.15 steps; +0.05 broke the line there)
+            self._dirty(MK.stamp3d(self.layer, (self.paint, self.erase), m0, m1, self.b_size.value(), self.b_hard.value(), **kw))
+
+    def _near(self, a, b):
+        """two hits close enough on the lekku to paint straight from one to the other (a chord this short follows the surface)"""
+        return float(np.linalg.norm(b[2] - a[2])) <= max(0.08, 0.5 * self.b_size.value())
+
+    def _walk(self, a, b, depth=0):
+        """the hits from a (not included) to b along the surface (11-24, the stray lines): painting straight from one hit to the next is only right when
+        they are close on the lekku. Otherwise the screen point halfway is picked and both halves are walked again, down to under half a pixel; what is
+        still apart then is a real gap (a silhouette, the far side, the other lekku) and gets None (no line across it).
+        hits: (triangle, uv, 3D point, screen position)"""
+        if self._near(a, b): return [b]
+        if depth >= 12 or a[3] is None or b[3] is None: return [None, b]
+        mx, my = (a[3][0] + b[3][0]) / 2.0, (a[3][1] + b[3][1]) / 2.0
+        if math.hypot(b[3][0] - a[3][0], b[3][1] - a[3][1]) < 0.5: return [None, b]
+        r = self.view.pick(G.QPointF(mx, my), "marks")
+        if r is None: return [None, b]                                                 # off the lekku in between
+        mid = (r[0], MK.uv_at(self.layer, r[0], r[1]), np.asarray(r[2], float), (mx, my))
+        return self._walk(a, mid, depth + 1) + self._walk(mid, b, depth + 1)
+
     def on_stroke_end(self):
-        self.last_uv = self.last_pt = None
-        if self.stroke_timer.isActive(): self.stroke_timer.stop(); self.update_preview(False)   # the last dabs now; the sharp version half a second later
+        self.last_hit = None; self._filled = False
+        if self._in_op: self.undo.end(); self._in_op = False; self._undo_btns()
+        if self.stroke_timer.isActive(): self.stroke_timer.stop(); self.stroke_redraw(final=True)   # the last dabs now; the sharp version half a second later
+
+    def fill_at(self, uv):
+        """the paint bucket at uv (11-24): the hand painting has three 'colours' - empty, paint, negative (a texel counts as painted from 'Border strength'
+        up). The clicked spot's colour, as far as it reaches unbroken (inside the layout, across its seams), becomes the 'Fills with' choice. An empty area also
+        stops at the regions / picture with that option"""
+        self._ensure_layers(); thr = int(round(self.f_thr.value() * 255)); QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            H, W = self.paint.shape; x, y = min(W - 1, int(uv[0] * W)), min(H - 1, int(uv[1] * H))
+            neg_, pos_ = self.erase >= thr, self.paint >= thr
+            kind = "negative" if neg_[y, x] else "paint" if pos_[y, x] else "empty"
+            bar = ~neg_ if kind == "negative" else ~(pos_ & ~neg_) if kind == "paint" else (pos_ | neg_)
+            if kind == "empty" and self.f_src.currentIndex() == 1:
+                key = (repr([r for r in self.regions if r.get("kind") != MK.BRUSH]), id(self.picture))
+                if self._fill_regions_key != key:
+                    self._fill_regions = MK.compose([r for r in self.regions if r.get("kind") != MK.BRUSH], MK.LAYER_W, MK.LAYER_H, picture=self.picture) >= thr / 255.0
+                    self._fill_regions_key = key
+                bar = bar | self._fill_regions
+            res = MK.fill_region(self.layer, uv, bar, grow=int(round(self.f_grow.value())))
+        finally: QApplication.restoreOverrideCursor()
+        if res is None: self.say("Nothing to fill there (outside the lekku, or the area is only a soft edge)."); return
+        box, m = res; x0, y0, x1, y1 = box
+        mode = self.f_with.currentIndex(); into = ("negative" if self.t_neg.isChecked() else "paint", "paint", "negative", "nothing")[mode]
+        self.undo.begin(); self.undo.touch((self.paint, self.erase), box)
+        p, e = self.paint[y0:y1, x0:x1], self.erase[y0:y1, x0:x1]
+        p[m] = 255 if into == "paint" else 0; e[m] = 255 if into == "negative" else 0
+        self._dirty(box)
+        if self.t_mirror.isChecked():                                                        # the other side: each texel there looks up its exact mirror
+            QApplication.setOverrideCursor(Qt.WaitCursor)
+            try:
+                side = lambda yy, xx: MK.side_of(self.layer, yy, xx); fy, fx = np.nonzero(m); fy, fx = fy + y0, fx + x0
+                dy, dx = MK.mirror_area(self.layer, fy, fx, side)
+                if len(dy):
+                    v = MK.sample(m.astype(np.float32), MK.mirror_texels(self.layer, dy, dx), origin=(x0, y0)) > 0.5; dy, dx = dy[v], dx[v]
+                if len(dy):
+                    tb = (int(dx.min()), int(dy.min()), int(dx.max()) + 1, int(dy.max()) + 1); self.undo.touch((self.paint, self.erase), tb)
+                    self.paint[dy, dx] = 255 if into == "paint" else 0; self.erase[dy, dx] = 255 if into == "negative" else 0; self._dirty(tb)
+            finally: QApplication.restoreOverrideCursor()
+        self.undo.end(); self._undo_btns(); self.stroke_redraw(final=True)
+        self.say("Filled %.1f square units (%s area -> %s)." % (m.sum() / float(MK.K * MK.LAYER_SCALE) ** 2, kind, into))
+
+    def mirror_copy(self, to_right):
+        """the hand painting of one side copied over the other (the scalp mirrored about its middle, the lekku halves as laid out), undo brings it back"""
+        if self.paint is None or not (self.paint.any() or self.erase.any()): self.say("Nothing painted yet."); return
+        H, W = self.paint.shape; src = -1 if to_right else 1
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:                                                                                          # every texel the copy can touch on the other side looks up
+            side = lambda yy, xx: MK.side_of(self.layer, yy, xx, W, H)                                # its EXACT mirror (MK.mirror_texels) and takes the painting
+            py, px = np.nonzero((self.paint > 0) | (self.erase > 0)); s_ = side(py, px)               # there: the mirrors of what is painted on this side, and
+            sy, sx = py[s_ == src], px[s_ == src]; dy0, dx0 = py[s_ == -src], px[s_ == -src]          # whatever is painted on the other side now (replaced)
+            ay, ax = MK.mirror_area(self.layer, sy, sx, side, W, H) if len(sy) else (sy, sx)
+            k = np.unique(np.r_[ay * W + ax, dy0 * W + dx0]); dy, dx = k // W, k % W
+            if not len(dy): self.say("Nothing painted on the %s side." % ("left" if to_right else "right")); return
+            tgt = MK.mirror_texels(self.layer, dy, dx, W, H); vals = [MK.sample(L_, tgt) for L_ in (self.paint, self.erase)]
+            box = (int(dx.min()), int(dy.min()), int(dx.max()) + 1, int(dy.max()) + 1)
+            self.undo.begin(); self.undo.touch((self.paint, self.erase), box)
+            for L_, v in zip((self.paint, self.erase), vals): L_[dy, dx] = np.clip(np.rint(v), 0, 255).astype(np.uint8)
+        finally: QApplication.restoreOverrideCursor()
+        self.undo.end(); self._undo_btns(); self._dirty(box); self.stroke_redraw(final=True)
+        self.say("Copied the %s side's hand painting over the %s side (Ctrl+Z undoes it)." % (("left", "right") if to_right else ("right", "left")))
 
     def clear_brush(self):
-        self.paint = self.erase = None; self.preview_timer.start()
+        """Clear painting: everything painted by hand (undo brings it back)"""
+        if self.paint is None: return
+        T = LayerUndo.T; H, W = self.paint.shape; self.undo.begin()
+        for l in (self.paint, self.erase):
+            for ty, tx in zip(*np.nonzero(l.reshape(H // T, T, W // T, T).any((1, 3)))): self.undo.touch((self.paint, self.erase), (tx * T, ty * T, (tx + 1) * T, (ty + 1) * T))
+        self.paint[:] = 0; self.erase[:] = 0; self.undo.end(); self._undo_btns(); self._dirty((0, 0, W, H)); self.stroke_redraw(final=True)
 
     # ------------------------------------------------------------------ picture
     def import_picture(self):
@@ -552,7 +904,7 @@ class MarkingsWindow(QMainWindow):
 
     def reload_picture(self):
         if not self.pic_path: return
-        try: self.picture, note = MK.picture_mask(self.pic_path, ("auto", "alpha", "brightness")[self.p_use.currentIndex()], self.p_inv.isChecked())
+        try: self.picture, note = MK.picture_mask(self.pic_path, ("auto", "alpha", "brightness", "guide")[self.p_use.currentIndex()], self.p_inv.isChecked())
         except Exception as exc: QMessageBox.warning(self, TITLE, "Could not read the picture:\n%s" % exc); return
         self.p_info.setText("%s: %s." % (os.path.basename(self.pic_path), note))
         if not self.x_name.text(): self.x_name.setText(os.path.splitext(os.path.basename(self.pic_path))[0])
@@ -571,8 +923,9 @@ class MarkingsWindow(QMainWindow):
             from PIL import Image
             mp = os.path.splitext(p)[0] + " - marking.png"; Image.fromarray((m * 255 + 0.5).astype(np.uint8)).save(mp)
         finally: QApplication.restoreOverrideCursor()
-        self.say("Saved %s (the layout: blue = this style, red = the junction, do not paint there; black = the current marking) and %s (the marking alone, white "
-                 "on black). Paint white on black at 1024 x 4096 and bring it back with Import picture." % (os.path.basename(p), os.path.basename(mp)))
+        self.say("Saved %s (the layout: light blue = this style, pink = the junction, do not paint there; black = the current marking) and %s (the marking "
+                 "alone, white on black). Paint on the guide in any colour but white / light blue / pink (or white on the black one) and bring it back with "
+                 "Import picture." % (os.path.basename(p), os.path.basename(mp)))
 
     # ------------------------------------------------------------------ colour, designs, export
     def _colour_btn(self):
@@ -583,8 +936,9 @@ class MarkingsWindow(QMainWindow):
         if c.isValid(): self.colour = c; self._colour_btn(); self.preview_timer.start()
 
     def new_design(self):
-        if (self.regions or self.picture is not None or self.paint is not None) and QMessageBox.question(self, TITLE, "Start a new marking (the current one is not saved)?") != QMessageBox.Yes: return
-        self.regions = []; self.picture = self.paint = self.erase = None; self.pic_path = None; self.design_path = None; self.p_info.setText("No picture.")
+        if (any(r.get("kind") != MK.BRUSH for r in self.regions) or self.picture is not None or self.paint is not None) and QMessageBox.question(self, TITLE, "Start a new marking (the current one is not saved)?") != QMessageBox.Yes: return
+        self.regions = [MK.brush_region()]; self.picture = self.paint = self.erase = None; self.pic_path = None; self.design_path = None; self.p_info.setText("No picture.")
+        self.undo.clear(); self._undo_btns()
         self.x_name.clear(); self.refresh_list(-1); self.update_preview()
 
     def save_design(self):
@@ -598,9 +952,10 @@ class MarkingsWindow(QMainWindow):
         if not p: return
         try: self.regions, self.picture, self.paint, self.erase, extra = MK.load_design(p)
         except Exception as exc: QMessageBox.warning(self, TITLE, "Could not open the design:\n%s" % exc); return
+        self.undo.clear(); self._undo_btns()
         self.design_path = p; self.x_name.setText(extra.get("name", "")); self.x_pack.setEditText(extra.get("pack", "") or self.x_pack.currentText())
         if extra.get("colour"): self.colour = QColor(extra["colour"]); self._colour_btn()
-        self.p_info.setText("Picture from the design." if self.picture is not None else "No picture."); self.refresh_list(0 if self.regions else -1); self.update_preview()
+        self.p_info.setText("Picture from the design." if self.picture is not None else "No picture."); self.refresh_list(-1); self.update_preview()
 
     def pick_out(self):
         p = QFileDialog.getExistingDirectory(self, "Mod folder for the marking", self.x_out.text())

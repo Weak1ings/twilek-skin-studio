@@ -37,7 +37,11 @@ CAP_BOTTOM = 4 + CAP_ROWS           # the scalp band's lower edge (rows)
 C_MAX = (TEX_W / 2 - 48) / K         # the widest circumference a half holds (~16 units; female lekku <= 14.8, male roots ~20: squeezed). The margin keeps the triangles that straddle the hidden seam inside the half (11-13: they spilled into the other half / off the picture)
 
 
-OFFSET = 0.03                        # game units the layer sits above the lekku surface (along the normals): identical depths flickered on static Back Long (in game 11-12)
+OFFSET = 0.0                         # game units the layer sits above the lekku surface (along the normals). 0.03 until 11-23 (identical depths seemed to
+                                     # flicker on static Back Long, 11-12; with exact copies and no decal flags it holds, 11-24 - see LAYER_SF1). Any lift lets the layer come up through the head before the lekku does where the lekku dives
+                                     # under the head at a shallow angle: there the layer's lekku part and its scalp part both covered the head (a band of
+                                     # double strength at the hairline, user 11-23). On the lekku's own vertices the layer shows exactly where the lekku shows,
+                                     # whatever head is in front (no head mesh baked into the files)
 
 
 def W_REF(a):
@@ -312,6 +316,7 @@ def marking_uv(X, T, UV, sex):
         if best is None or sc < best[0]: best = (sc, res, mode)
         if sc == 0: break
     res = best[1]; res[1]["arc_mode"] = best[2]; res[1]["bad"] = best[0]
+    res = (_weld_uv(X, res[0], res[2][0]), res[1], res[2])
     if len(_UV_CACHE) > 64: _UV_CACHE.clear()
     _UV_CACHE[key] = copy.deepcopy(res)
     if disk:
@@ -319,8 +324,284 @@ def marking_uv(X, T, UV, sex):
         except OSError: pass
     return res
 _UV_CACHE = {}
-LAYOUT_VERSION = "v2.2"                                              # change it when the layout code changes: cached layouts are keyed with it
+LAYOUT_VERSION = "v2.6"                                              # change it when the layout code changes: cached layouts are keyed with it (v2.3 11-24: _weld_uv;
+                                                                     # v2.4 11-24: one layer vertex per spot within a piece, _marking_uv;
+                                                                     # v2.5 11-24: exact overlaps, orphans, _fit_half, _untangle_root)
+WELD_TEXELS = 8.0                                                    # copies of one vertex whose markings UVs differ by less than this (1x texels) are merged
+
+
+def _weld_uv(X, uv, src):
+    """copies of a vertex (the skin layout's island borders) must sit at ONE place in the markings picture unless the layout cuts there on purpose (the
+    hidden-side seam: a circumference apart; the scalp / lekku junction: 10+ texels). Some meshes came out with copies a few texels apart (the physics
+    meshes: hundreds, 11-24), which opened cracks the hand painting showed as pale hairlines. Copies closer than WELD_TEXELS get their mean."""
+    uv = np.array(uv, np.float64, copy=True); P = np.asarray(X, np.float64)[np.asarray(src)]
+    _, g = np.unique(np.round(P * 1e4).astype(np.int64), axis=0, return_inverse=True); g = np.asarray(g).ravel()
+    n = np.bincount(g); px = uv * [TEX_W, TEX_H]
+    mx, my = np.bincount(g, px[:, 0]) / n, np.bincount(g, px[:, 1]) / n
+    sp = np.zeros(len(n)); np.maximum.at(sp, g, np.hypot(px[:, 0] - mx[g], px[:, 1] - my[g]))
+    w = (n[g] > 1) & (sp[g] > 0) & (sp[g] < WELD_TEXELS / 2.0)                      # (spread from the mean: half the largest gap)
+    uv[w, 0] = mx[g][w] / TEX_W; uv[w, 1] = my[g][w] / TEX_H
+    return uv
 CACHE_DIR = None                                                     # a folder for laid-out styles (the Skin Studio: work/markings_cache): a style is laid out once
+
+
+OVERLAP_AREA = 0.5                                                   # texels^2 two triangles must truly share (polygon clipping) to count as overlapping
+
+
+def _clip_area(a, b):
+    """the area two 2D triangles truly share"""
+    q = _clip_poly(a, b)
+    if len(q) < 3: return 0.0
+    return 0.5 * abs(np.dot(q[:, 0], np.roll(q[:, 1], -1)) - np.dot(q[:, 1], np.roll(q[:, 0], -1)))
+
+
+def _far_pair(P, T, px, a, b):
+    """two triangles that truly share texels (> OVERLAP_AREA) AND put those texels on places of the lekku more than FAR_UNITS apart: the shared polygon's corners
+    taken to 3D through each triangle (the gap is affine over the polygon: its corners hold the largest). Centre distances flagged coincident layers (a
+    loose flap lying on the root, MaleBackExtraLong 11-24) -> bool"""
+    q = _clip_poly(px[T[a]], px[T[b]])
+    if len(q) < 3 or 0.5 * abs(np.dot(q[:, 0], np.roll(q[:, 1], -1)) - np.dot(q[:, 1], np.roll(q[:, 0], -1))) <= OVERLAP_AREA: return False
+    def bary(tri):
+        v0, v1 = tri[1] - tri[0], tri[2] - tri[0]; den = v0[0] * v1[1] - v1[0] * v0[1]
+        if abs(den) < 1e-12: return np.full((len(q), 3), 1.0 / 3)
+        d = q - tri[0]; l1 = (d[:, 0] * v1[1] - v1[0] * d[:, 1]) / den; l2 = (v0[0] * d[:, 1] - d[:, 0] * v0[1]) / den; return np.c_[1 - l1 - l2, l1, l2]
+    pa = bary(px[T[a]]) @ np.asarray(P, float)[T[a]]; pb = bary(px[T[b]]) @ np.asarray(P, float)[T[b]]
+    return float(np.linalg.norm(pa - pb, axis=1).max()) * 1.087 > FAR_UNITS
+
+
+def _clip_poly(a, b):
+    """the polygon two 2D triangles truly share (Sutherland-Hodgman: a clipped by b) -> (n, 2), n < 3 when they share none"""
+    def ccw(t): return t if (t[1, 0] - t[0, 0]) * (t[2, 1] - t[0, 1]) - (t[2, 0] - t[0, 0]) * (t[1, 1] - t[0, 1]) >= 0 else t[::-1]
+    poly = [tuple(p) for p in ccw(np.asarray(a, float))]; b = ccw(np.asarray(b, float))
+    for i in range(3):
+        if not poly: return np.zeros((0, 2))
+        p0, p1 = b[i], b[(i + 1) % 3]; inside = lambda p: (p1[0] - p0[0]) * (p[1] - p0[1]) - (p1[1] - p0[1]) * (p[0] - p0[0]) >= 0
+        out = []
+        for j in range(len(poly)):
+            c, d = poly[j], poly[(j + 1) % len(poly)]; ic, id_ = inside(c), inside(d)
+            if ic: out.append(c)
+            if ic != id_:
+                den = (d[0] - c[0]) * (p1[1] - p0[1]) - (d[1] - c[1]) * (p1[0] - p0[0])
+                if abs(den) > 1e-12:
+                    t = ((p0[0] - c[0]) * (p1[1] - p0[1]) - (p0[1] - c[1]) * (p1[0] - p0[0])) / den; out.append((c[0] + t * (d[0] - c[0]), c[1] + t * (d[1] - c[1])))
+        poly = out
+    return np.asarray(poly, float).reshape(-1, 2)
+
+
+_UNTANGLE_NOTE = []; _UNTANGLE_FORCE = False
+def _note(i, px): _UNTANGLE_NOTE.append(i); return px
+
+
+UNTANGLE_MARGINS = (1.5, 3.0, 5.0)                                   # units past the last bad triangle: a wider collar when a narrow one stays tangled
+
+
+def _untangle_root(P, T, px, arcv, cx, half=TEX_W / 4 - 3.0):
+    """_untangle_once with a wider collar each time while that helps (11-24: MaleBackExtraLong kept 18 bad triangles with 1.5) -> px"""
+    for m in UNTANGLE_MARGINS: px = _untangle_once(P, T, px, arcv, cx, half, m)
+    return px
+
+
+def _untangle_once(P, T, px, arcv, cx, half=TEX_W / 4 - 3.0, margin=1.5):
+    """the root collar of a strip, re-laid when it still folds or overlaps itself after repair_chart (11-24: every male style; where the root merges into the
+    scalp the lekku is no clean tube and its 'around' coordinate tangles). The collar = the strip's triangles down to `margin` units past the last bad one.
+    Its vertices shared with the rest stay; its own outer edge (the strip's top edge and the two sides of the hidden cut, one boundary run) goes onto a frame -
+    up the half's edge, across the top row, down the other edge - spaced by their length on the lekku; the inside is a Tutte embedding (each vertex the mean
+    of its neighbours), which cannot fold inside a convex frame. Kept only when the strip has fewer bad triangles after -> px"""
+    P = np.asarray(P, float); T = np.asarray(T, int); px = np.asarray(px, float); arcv = np.asarray(arcv, float)
+    e3 = P[T]; a3 = 0.5 * np.linalg.norm(np.cross(e3[:, 1] - e3[:, 0], e3[:, 2] - e3[:, 0]), axis=1); real = a3 > 1e-4; cen = P[T].mean(1); sc_ = K * 1.087
+    score, bad = _layout_bad(P, T, px, sc_, real, a3, cen)
+    if score == 0: return _note(9, px)
+    top = arcv.min(); badv = np.unique(T[bad]); a_hi = arcv[badv].max() + margin
+    if arcv[badv].min() > top + 8.0: return _note(11, px)                                     # not at the root (other folds: repair_chart's job)
+    reg = np.all(arcv[T] <= a_hi, axis=1)
+    from collections import defaultdict
+    for _p in range(8):                                                             # pinches (the collar's edge touching itself at one vertex, 11-24:
+        ec = defaultdict(int)                                                       # MaleTightLong, MaleBackExtraLong): the triangles round them join it
+        for t in T[reg]:
+            for k in range(3): a_, b_ = int(t[k]), int(t[(k + 1) % 3]); ec[(min(a_, b_), max(a_, b_))] += 1
+        bdeg = defaultdict(int)
+        for (a_, b_), c in ec.items():
+            if c == 1: bdeg[a_] += 1; bdeg[b_] += 1
+        pinch = [v for v, c in bdeg.items() if c > 2]
+        if not pinch: break
+        reg |= np.isin(T, pinch).any(1)
+    from scipy.sparse import coo_matrix as _coo
+    from scipy.sparse.csgraph import connected_components as _cc
+    rt = np.flatnonzero(reg); e_ = np.r_[T[rt][:, [0, 1]], T[rt][:, [1, 2]]]       # only the collar's main piece: a scrap of the strip that touches it
+    _, lab_ = _cc(_coo((np.ones(len(e_)), (e_[:, 0], e_[:, 1])), shape=(len(P), len(P))), directed=False)   # nowhere has nothing to hold it (it went to 0, 0)
+    tl_ = lab_[T[rt, 0]]; scrap_t = rt[tl_ != np.bincount(tl_).argmax()]; reg[scrap_t] = False
+    if reg.sum() < 10 or reg.all(): return _note(13, px)
+    RV = np.unique(T[reg]); out_v = np.zeros(len(P), bool); out_v[T[~reg].ravel()] = True
+    from collections import defaultdict
+    ec = defaultdict(int)
+    for t in T[reg]:
+        for k in range(3): a_, b_ = int(t[k]), int(t[(k + 1) % 3]); ec[(min(a_, b_), max(a_, b_))] += 1
+    he = {}                                                                         # the collar's boundary (its lower edge, shared, + its own outer edge),
+    for ti in np.flatnonzero(reg):                                                  # walked by the triangles' winding: a vertex where two triangles only
+        t = T[ti]                                                                   # touch (a bowtie in the mesh, MaleBackExtraLong's root edge 11-24) is
+        for k in range(3):                                                          # passed twice, each time with its own fan
+            h_ = (int(t[k]), int(t[(k + 1) % 3]))
+            if h_ in he: return _note(23, px)                                       # mixed winding: leave it
+            he[h_] = ti
+    bh = [h_ for h_ in he if (h_[1], h_[0]) not in he]
+    def out_of(b, t):
+        for _ in range(64):
+            tt = [int(x) for x in T[t]]; c = tt[(tt.index(b) + 1) % 3]
+            if (c, b) not in he: return (b, c)
+            t = he[(c, b)]
+        return None
+    left_ = set(bh); loops = []
+    while left_:
+        h_ = next(iter(left_)); lp = []
+        while h_ in left_:
+            left_.discard(h_); lp.append(h_[0]); h_ = out_of(h_[1], he[h_])
+            if h_ is None: return _note(28, px)
+        loops.append(lp)
+    loops.sort(key=lambda lp: (-int(out_v[lp].any()), -len(lp))); loop = loops.pop(0)   # the outer loop: the one tied to the rest, longest
+    while True:                                                                     # a bowtie's other lobe is its own loop through the same vertex:
+        k_ = next((k for k, lp in enumerate(loops) if set(lp) & set(loop)), None)   # spliced in there (the outer edge passes that vertex twice)
+        if k_ is None: break
+        lp = loops.pop(k_); v_ = next(v for v in lp if v in set(loop)); i_ = loop.index(v_); r_ = lp.index(v_)
+        loop = loop[:i_] + lp[r_:] + lp[:r_] + loop[i_:]
+    # loops left = holes inside the collar: their vertices are solved like the inside (Tutte), pinned ones stay
+    L = np.array(loop); pin = out_v[L]
+    if pin.all() or not pin.any(): return _note(30, px)
+    k0 = int(np.flatnonzero(pin & ~np.roll(pin, -1))[0])                           # the last pinned vertex before the free run
+    run = []; j = (k0 + 1) % len(L)
+    while not pin[j]: run.append(L[j]); j = (j + 1) % len(L)
+    if len((set(range(len(L))) - set(np.flatnonzero(pin)))) != len(run): return _note(34, px)    # more than one free run: leave it
+    A, B = L[k0], L[j]                                                              # the run goes A -> ... -> B round the outside
+    pa, pb = px[A], px[B]; yt = LEKKU_TOP + K * (top - LU.A_START)
+    left, right = (pa, pb) if pa[0] <= pb[0] else (pb, pa); x_l, x_r = cx - half, cx + half
+    frame = [left, (x_l, max(min(left[1], yt), yt)), (x_l, yt), (x_r, yt), (x_r, max(min(right[1], yt), yt)), right]
+    if pa[0] > pb[0]: frame = frame[::-1]
+    frame = np.asarray(frame, float); seg = np.linalg.norm(np.diff(frame, axis=0), axis=1); cf = np.r_[0, np.cumsum(seg)]
+    chain = [A] + run + [B]; cl = np.r_[0, np.cumsum(np.linalg.norm(np.diff(P[chain], axis=0), axis=1))]; tpos = cl / max(cl[-1], 1e-9) * cf[-1]
+    new = px.copy(); acc = defaultdict(list)
+    for v, s in zip(run, tpos[1:-1]):
+        i = min(np.searchsorted(cf, s, side="right") - 1, len(seg) - 1); f = (s - cf[i]) / max(seg[i], 1e-9); acc[int(v)].append(frame[i] + f * (frame[i + 1] - frame[i]))
+    for v, ps in acc.items(): new[v] = np.mean(ps, axis=0)                          # (a bowtie vertex: between its two places on the frame)
+    fixed = np.zeros(len(P), bool); fixed[L] = True; fixed[~np.isin(np.arange(len(P)), RV)] = True
+    inner = np.flatnonzero(~fixed)
+    if len(inner):
+        from scipy.sparse import coo_matrix
+        from scipy.sparse.linalg import spsolve
+        idx = -np.ones(len(P), int); idx[inner] = np.arange(len(inner)); rows, cols, vals = [], [], []; rhs = np.zeros((len(inner), 2))
+        wts = defaultdict(float)                                                   # mean-value weights (Floater) from the 3D shape: always positive (no
+        for t in T[reg]:                                                           # folds inside a convex frame) and far kinder to proportions than uniform
+            for k in range(3):
+                i0, i1, i2 = int(t[k]), int(t[(k + 1) % 3]), int(t[(k + 2) % 3]); d1, d2 = P[i1] - P[i0], P[i2] - P[i0]
+                l1, l2 = max(np.linalg.norm(d1), 1e-9), max(np.linalg.norm(d2), 1e-9); ang = np.arccos(np.clip(d1 @ d2 / (l1 * l2), -1, 1)); h = np.tan(ang / 2)
+                wts[(i0, i1)] += h / l1; wts[(i0, i2)] += h / l2
+        adj = defaultdict(list)
+        for (a_, b_), w_ in wts.items(): adj[a_].append((b_, w_))
+        for v in inner:
+            i = idx[v]; tot = sum(w_ for _, w_ in adj[v]); rows.append(i); cols.append(i); vals.append(tot)
+            for u, w_ in adj[v]:
+                if fixed[u]: rhs[i] += w_ * new[u]
+                else: rows.append(i); cols.append(idx[u]); vals.append(-w_)
+        M = coo_matrix((vals, (rows, cols)), shape=(len(inner), len(inner))).tocsr()
+        import warnings
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore"); new[inner, 0] = spsolve(M, rhs[:, 0]); new[inner, 1] = spsolve(M, rhs[:, 1])
+    if not np.isfinite(new).all(): return _note(99, px)                             # a part of the collar not tied to its frame: leave it
+    rest_ = np.ones(len(T), bool); rest_[reg] = False; rest_[scrap_t] = False; held = np.zeros(len(P), bool); held[T[rest_].ravel()] = True
+    sv = np.setdiff1d(np.unique(T[scrap_t]), RV); sv = sv[~held[sv]]              # loose scraps (islands nothing else holds, a 5-triangle flap lying on
+    if len(sv):                                                                     # MaleBackExtraLong's root 11-24): each shrunk to ONE point, the collar's
+        from scipy.spatial import cKDTree                                           # spot nearest its middle - it covers no texels (per vertex it straddled
+        rt2 = np.flatnonzero(reg); tr2 = cKDTree(P[T[rt2]].mean(1))                 # the hidden cut: triangles across the whole collar)
+        for c_ in np.unique(lab_[sv]):
+            vs_ = sv[lab_[sv] == c_]; p_ = P[vs_].mean(0); best = None
+            for ti in rt2[np.atleast_1d(tr2.query(p_, k=min(12, len(rt2)))[1])]:
+                w = _closest_bary(p_, *P[T[ti]]); d = np.linalg.norm(w @ P[T[ti]] - p_)
+                if best is None or d < best[0]: best = (d, w @ new[T[ti]])
+            new[vs_] = best[1]
+    f1, f2 = _fold_far(P, T, px, real, cen), _fold_far(P, T, new, real, cen); _UNTANGLE_NOTE.append(("tried", f1, f2))
+    return new if (f2 < f1 or _UNTANGLE_FORCE) else px                             # judged by folds + overlaps only: squashed slivers along the frame
+                                                                                    # are harmless (marks never show elsewhere); MaleBackLong 3050 -> 1 texels
+
+
+def _fold_far(P, T, px, real, cen):
+    """triangles that fold or truly share texels with a place more than FAR_UNITS away (what makes a mark show up elsewhere) -> count"""
+    sa = _signed_area(px, T); sg = np.sign(np.median(sa[real])); bad = real & (np.sign(sa) != sg)
+    for a_, b_ in _overlaps(px, T, 1.0):
+        if np.linalg.norm(cen[a_] - cen[b_]) * 1.087 > FAR_UNITS and _far_pair(P, T, px, a_, b_): bad[a_] = bad[b_] = True
+    return int(bad.sum())
+
+
+def _fit_half(px, cx, half=TEX_W / 4 - 3.0, bin_=4.0, sigma=6.0):
+    """a strip's vertices (full-size texels) squeezed row by row around its half's middle cx so every row fits within cx +- half: the repair re-flattens the
+    male roots at true size (~20 units round; a half holds ~16) and they grew over the other lekku (11-24). x' = cx + (x - cx) * s(row), s smooth along the
+    rows and <= 1: no flips, no overlaps, nothing moves where it already fits -> px"""
+    px = np.asarray(px, float).copy(); y = px[:, 1]; r = np.abs(px[:, 0] - cx)
+    b = np.floor((y - y.min()) / bin_).astype(int); nb = int(b.max()) + 1
+    ext = np.zeros(nb); np.maximum.at(ext, b, r)
+    need = np.minimum(1.0, half / np.maximum(ext, 1e-9))
+    if need.min() >= 1.0: return px
+    from scipy.ndimage import minimum_filter1d, gaussian_filter1d
+    s = gaussian_filter1d(minimum_filter1d(need, size=int(4 * sigma) + 1), sigma); s = np.minimum(s, need)   # smooth, never above what a row needs
+    sv = np.interp((y - y.min()) / bin_, np.arange(nb) + 0.5, s)
+    px[:, 0] = cx + (px[:, 0] - cx) * sv
+    return px
+
+
+def _fit_top(px, ymin=CAP_BOTTOM + 3.0, blend=3.0):                    # (the Studio takes rows <= CAP_BOTTOM + 2 for the scalp chart)
+    """a strip's vertices kept below the scalp band: rows above ymin and a stretch below them are squeezed down (y only, monotone: no folds) - the strip
+    repair is judged on its own chart and pushed MaleTightLong's right root ~50 rows into the scalp, over the scalp's own triangles (1630 texels 11-24) -> px"""
+    px = np.asarray(px, float).copy(); lo = px[:, 1].min()
+    if lo >= ymin: return px
+    y0 = ymin + blend * (ymin - lo); m = px[:, 1] < y0
+    px[m, 1] = y0 - (y0 - px[m, 1]) * (y0 - ymin) / (y0 - lo)
+    return px
+
+
+ORPHAN_TRIS = 12                                                     # a piece of the picture this small inside a chart is a stray (the scalp map's odd corners)
+
+
+def _merge_orphans(px, P, T2, tch):
+    """pieces of a chart with fewer than ORPHAN_TRIS triangles: each of their vertices takes the place of its copy (same spot on the lekku) in the big piece
+    next to it, so they stop lying over another part of the picture (11-24: 2 scalp triangles over the scalp's edge) -> px"""
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+    px = np.asarray(px, float).copy(); n = len(px)
+    e = np.r_[T2[:, [0, 1]], T2[:, [1, 2]], T2[:, [2, 0]]]; _, lab = connected_components(coo_matrix((np.ones(len(e)), (e[:, 0], e[:, 1])), shape=(n, n)), directed=False)
+    tl = lab[T2[:, 0]]; size = np.bincount(tl, minlength=lab.max() + 1)
+    _, pid = np.unique(np.round(np.asarray(P, float) * 1e4).astype(np.int64), axis=0, return_inverse=True); pid = np.asarray(pid).ravel()
+    vch = np.zeros(n, int); vch[T2.ravel()] = np.repeat(tch, 3)
+    big = size[lab] >= ORPHAN_TRIS
+    for v in np.unique(T2[size[tl] < ORPHAN_TRIS]):
+        c = np.flatnonzero((pid == pid[v]) & big & (vch == vch[v]))
+        if len(c): px[v] = px[c[np.argmin(np.linalg.norm(px[c] - px[v], axis=1))]]
+    return px
+
+
+SCALP_JOIN = 8.0                                                     # texels: a spot's scalp-map places closer than this are one place (the cuts open 32+)
+
+
+def _scalp_clusters(T, scalp_t, pid, cpx, exact):
+    """{(triangle, corner): place group} for the scalp triangles: a spot's corners whose map places lie within SCALP_JOIN of each other (chained) share one
+    layer vertex. A scalp that is not the reference mesh (LynMe, part of most styles) takes each triangle's place from the reference triangle nearest
+    it, so a spot got a slightly different place in each of its triangles: loose triangles the repair could not pull together, 0.2-0.5 units of smear
+    (LynMe 2021 texels, 11-24). The real cuts (the root openings) stay apart. A group with corners of triangles that ARE in the reference takes their place
+    (exact; averaging moved them, BackExtraLong 0 -> 28 texels) -> (groups, cpx with each group's corners at one place)"""
+    from collections import defaultdict
+    grp = defaultdict(list); out = {}; cpx = np.array(cpx, float, copy=True)
+    for ti in np.flatnonzero(scalp_t):
+        for k in range(3): grp[int(pid[T[ti, k]])].append((int(ti), k))
+    for cs in grp.values():
+        pts = np.array([cpx[ti, k] for ti, k in cs]); lab = -np.ones(len(cs), int); n_ = 0
+        for i in range(len(cs)):
+            if lab[i] >= 0: continue
+            lab[i] = n_; stack = [i]
+            while stack:
+                j = stack.pop(); nb = np.flatnonzero((lab < 0) & (np.linalg.norm(pts - pts[j], axis=1) < SCALP_JOIN)); lab[nb] = n_; stack.extend(nb.tolist())
+            n_ += 1
+        for (ti, k), l in zip(cs, lab): out[(ti, k)] = int(l)
+        for l in range(n_):
+            m = lab == l; ex = m & np.array([bool(exact[ti]) for ti, _ in cs])
+            p_ = pts[ex].mean(0) if ex.any() else pts[m].mean(0)
+            for i in np.flatnonzero(m): cpx[cs[i][0], cs[i][1]] = p_
+    return out, cpx
 
 
 def _strip_score(X, res):
@@ -360,28 +641,40 @@ def _marking_uv(X, T, UV, sex, mode="clamp"):
     chart = np.where(scalp_t, 0, np.where(vs == 0, 1, vs)); tp = phi[T]; wrap = (chart != 0) & ((tp.max(1) - tp.min(1)) > 0.5)
     cpx = np.zeros((len(T), 3, 2))
     if scalp_t.any(): cpx[scalp_t] = scalp_tri_px(X[T[scalp_t]], sex)
-    key = {}; src = []; ch = []; ph2 = []; spx = []; T2 = np.zeros_like(T)
-    for ti in range(len(T)):
-        c_ = chart[ti]
-        for k in range(3):
+    key = {}; src = []; ch = []; ph2 = []; spx = []; ns_ = []; T2 = np.zeros_like(T)
+    _, pid = np.unique(np.round(X * 1e4).astype(np.int64), axis=0, return_inverse=True); pid = np.asarray(pid).ravel()   # one layer vertex per SPOT within a piece:
+    if scalp_t.any():
+        skey = _scalp_ref(sex)[3]; sexact = np.zeros(len(T), bool)
+        for ti in np.flatnonzero(scalp_t): sexact[ti] = skey.get(tuple(sorted(tuple(np.round(x, 3)) for x in X[T[ti]]))) is not None
+        sclu, cpx = _scalp_clusters(T, scalp_t, pid, cpx, sexact)
+    else: sclu = {}
+    for ti in range(len(T)):                                                 # the shell's copies (skin-layout island borders) were separate vertices that
+        c_ = chart[ti]                                                       # repair_chart moved apart - slits whose sides overlapped (the physics meshes'
+        for k in range(3):                                                   # extra rings: stray marks when painting, 11-24)
             v = int(T[ti, k])
-            if c_ == 0: q_ = tuple(np.round(cpx[ti, k], 2)); kk = (v, 0, q_)
-            else: w = bool(wrap[ti] and phi[v] < 0.5); kk = (v, c_, w)
+            if c_ == 0: kk = (int(pid[v]), 0, sclu[(ti, k)])                  # the scalp: per spot AND map place (its map cuts each root opening open)
+            else: w = bool(wrap[ti] and phi[v] < 0.5); kk = (int(pid[v]), c_, w)
             if kk not in key:
                 key[kk] = len(src); src.append(v); ch.append(c_)
-                ph2.append(0.0 if c_ == 0 else phi[v] + (1.0 if kk[2] else 0.0)); spx.append(cpx[ti, k] if c_ == 0 else (0.0, 0.0))
+                ph2.append(0.0 if c_ == 0 else phi[v] + (1.0 if kk[2] else 0.0)); spx.append(np.zeros(2)); ns_.append(0)
             T2[ti, k] = key[kk]
-    src = np.asarray(src); ch = np.asarray(ch); ph2 = np.asarray(ph2); spx = np.asarray(spx, float); px = np.zeros((len(src), 2))
+            if c_ == 0: spx[key[kk]] = spx[key[kk]] + cpx[ti, k]; ns_[key[kk]] += 1
+    src = np.asarray(src); ch = np.asarray(ch); ph2 = np.asarray(ph2); spx = np.asarray(spx, float) / np.maximum(np.asarray(ns_), 1)[:, None]; px = np.zeros((len(src), 2))
     lek = ch != 0
     a = np.clip(arc[src[lek]], LU.A_START, LU.A_END)
     px[lek, 0] = np.where(ch[lek] < 0, CX[-1], CX[1]) + K * (ph2[lek] - 0.5) * width[src[lek]]; px[lek, 1] = LEKKU_TOP + K * (a - LU.A_START)
     px[~lek] = spx[~lek]
     tch = ch[T2[:, 0]]
-    for c_ in (-1, 1):                                                       # where a strip still folds (coils, the root bend): re-flatten that patch locally
-        tm = tch == c_
+    px = _merge_orphans(px, X[src], T2, tch)                                 # tiny pieces the maps left over another piece: onto their neighbours
+    for c_ in (0, -1, 1):                                                    # where a piece still folds (coils, the root bend, the scalp's edge): re-flatten
+        tm = tch == c_                                                       # that patch locally
         if not tm.any(): continue
         vv = np.unique(T2[tm]); li = np.full(len(src), -1); li[vv] = np.arange(len(vv))
         px[vv] = repair_chart(X[src[vv]], li[T2[tm]], px[vv], K * 1.087)
+        if c_ != 0:
+            px[vv] = _fit_half(px[vv], CX[c_])                                           # back inside its half (the male roots: wider than a half holds)
+            px[vv] = _untangle_root(X[src[vv]], li[T2[tm]], px[vv], arc[src[vv]], CX[c_])   # a root collar the repair could not untangle
+            px[vv] = _fit_top(px[vv])                                                    # below the scalp band (the repair pushed a root up into it)
     out = px / np.array([TEX_W, TEX_H], float)
     bad = kind[src] < 0
     if bad.any():
@@ -400,6 +693,8 @@ BLANK = r"textures\Twilek\Markings\Blank.dds"                       # the layers
 LAYER_N = {"female": r"textures\Twilek\Markings\FemaleLayer_n.dds", "male": r"textures\Twilek\Markings\MaleLayer_n.dds"}
 # the layers' normal maps: the lekku normal map (creases, folds, its specular mask in the alpha) BAKED into the markings layout (bake_layer_normal). Without a
 # normal map the layer got the full specular strength (3.0): ~30x shinier than the lekku under it, and no creases (in game 11-12).
+FLAT_LAYER_N = True                                                  # 11-25: the layers' normal maps are FLAT (lekku_markings_set.layer_normals, the Studio's
+                                                                     # layer_normal): pore-sized lekku relief sampled at the layer's coarser grid became dents
 LAYER_SPEC_MASK = 8                                                  # the lekku's specular mask (alpha of FemaleLekku_n / MaleLekku_n, nearly everywhere)
 # (11-13 v1 baked the wrinkle rings into this map too: every marking showed creases the smooth lekku under it lacks. Creases are a marking now, with
 # their own relief map: lekku_creases, <pack>\_Normal)
@@ -411,12 +706,27 @@ BAKE_REF = {"female": r"Twilek\Styles\BackLong.nif", "male": r"Twilek\Male\MaleB
 # shader of a layer = RaceMenu's overlay template (meshes\actors\character\character assets\body_overlay.nif): skin tint (type 5; NiOverride key 7 sets its colour),
 # alpha blended (NiAlphaProperty 4845, threshold 0), drawn on the lekku's own surface (same vertices). Changed: no model-space normals (no normal map here), no
 # shadow casting (the lekku casts it), Own_Emit kept (glow = NiOverride keys 0 / 1).
-LAYER_SF1 = 0x82601303 & ~0x1000 & ~0x200
+LAYER_SF1 = 0x82601303 & ~0x1000 & ~0x200      # NO Decal / Dynamic_Decal (11-24): with OFFSET 0 the layer's vertices are bit-identical to the lekku's (same bone,
+                                                # format, no morphs), so it ties the lekku's depth exactly and draws over it (blended, after the opaque lekku): no
+                                                # shimmer in game (user test A, 11-24). The decal flags (11-16 .. 11-23) push the layer forward by a fixed
+                                                # depth-buffer amount that grows with distance: far away the markings came out over the forehead where the lekku
+                                                # dives shallowly under the head (tests B Decal only, C Dynamic_Decal only: same overlap).
+                                                            # Spell effect shaders (Stoneflesh ...) do not show over the layers - nor over any RaceMenu overlay,
+                                                            # even fully opaque face / body paint (user test 11-16); only tints (baked into the face texture) get them
 LAYER_SF2 = 0x02008081
 # SHADER 'skin' (RaceMenu overlays: soft light, b^2 + 2tb(1-b) -> mid grey patterns reach 25-75 % only) or 'hair' (hair tint: the colour MULTIPLIES -> white
 # patterns give exactly the picked colour, black included; Community Shaders' Hair Specular may light it like hair). In game test 2026-11-12.
 SHADER = "skin"
 LAYER_ALPHA = (4845, 0)
+
+
+def _is_collider(sh):
+    """a physics collider shape (VirtualHead / VirtualBody / VirtualGround ...): no BSLightingShaderProperty in the source item, OR - an item this tool built
+    before (11-23: rebuilding from installed items drew the colliders in game) - the empty shader such a copy gets: no textures, no flags but Skinned"""
+    shd = sh.shader
+    if getattr(shd, "blockname", None) != "BSLightingShaderProperty": return True
+    pr = shd.properties
+    return not any(v for v in dict(shd.textures).values()) and (pr.Shader_Flags_1 & ~0x2) == 0 and pr.Shader_Flags_2 == 0
 
 
 def _copy_shape(dst, src, types, sh, nodemap, name, uvs=None, dynamic=False, layer=False, NODEID_NONE=0xFFFFFFFF, debug_tex=None, remap=None, sex=None, lift=None):
@@ -428,7 +738,7 @@ def _copy_shape(dst, src, types, sh, nodemap, name, uvs=None, dynamic=False, lay
     props.bufType = 30 if dynamic else 31
     props.shaderPropertyID = props.alphaPropertyID = props.skinInstanceID = props.collisionID = NODEID_NONE
     props.controllerID = NODEID_NONE; props.extraDataCount = 0
-    bare = getattr(sh.shader, "blockname", None) != "BSLightingShaderProperty"                  # a physics collider: no shader of its own, must never draw
+    bare = _is_collider(sh)                                                                      # a physics collider: must never draw
     verts = np.asarray(sh.verts, float)[sv]
     if layer and sh.normals:                                                                      # lifted off the lekku surface (no depth ties)
         nrm = np.asarray(sh.normals, float)[sv]; nrm /= np.maximum(np.linalg.norm(nrm, axis=1, keepdims=True), 1e-9)
@@ -533,6 +843,7 @@ def head_lift(lk, sex, src_path):
     """per lekku vertex: how far its layer copy is lifted off the lekku. OFFSET, except where the lekku runs into / under the head: there the layer may only rise
     as high as the lekku itself is above the head (clamped to 0 .. OFFSET), so where the lekku hides under the head skin its layer hides too. A full OFFSET
     lifted the layer's buried border out through the head: a thin strip of marking over the face paint at the hairline (in game 11-12). None = no head found."""
+    if OFFSET <= 0: return None                                                 # no lift at all (11-23): nothing to trim
     import lekku_snap as LS
     hd = _head(sex, src_path)
     if hd is None: return None
@@ -573,7 +884,7 @@ def write_layer_nif(src_path, dst_path, sex=None, debug_tex=None, twins=None):
                 lift=head_lift(lk, sex, src_path))
     _stamp(dst)
     os.makedirs(os.path.dirname(dst_path), exist_ok=True); dst.save()
-    return dict(sex=sex, verts=len(uv), unknown=int((pr["kind"] < 0).sum()))
+    return dict(sex=sex, verts=len(uv), unknown=int((pr["kind"] < 0).sum()), twin=pr.get("twin"))
 
 
 def write_item_nif(src_path, dst_path, sex=None, debug_tex=None, twins=None):
@@ -595,6 +906,7 @@ def write_item_nif(src_path, dst_path, sex=None, debug_tex=None, twins=None):
         nn = dst.add_node(nd.name, nd.transform, parent=nodemap.get(nd.parent.id if nd.parent else src.root.id, dst.root)); nn.flags = nd.flags; nodemap[nid] = nn
     from pyn.pynifly import NiStringExtraData
     for sh in src.shapes:
+        if sh.name in ITEM_SHAPES: continue                                                    # an item built before: its old layers are replaced
         new = _copy_shape(dst, src, types, sh, nodemap, sh.name, dynamic=False, NODEID_NONE=NONE)
         for e in sh.extra_data():
             if getattr(e, 'string_data', None) is not None: NiStringExtraData.New(dst, e.name, e.string_data, parent=new)
@@ -602,9 +914,9 @@ def write_item_nif(src_path, dst_path, sex=None, debug_tex=None, twins=None):
     for nm in ITEM_SHAPES: _copy_shape(dst, src, types, lk, nodemap, nm, uvs=uv, dynamic=False, layer=True, NODEID_NONE=NONE, debug_tex=debug_tex, remap=remap, sex=sex, lift=lift)
     _stamp(dst)
     for e in src.root.extra_data():
-        if getattr(e, 'string_data', None) is not None: NiStringExtraData.New(dst, e.name, e.string_data, parent=dst.root)
+        if getattr(e, 'string_data', None) is not None and e.name != STAMP: NiStringExtraData.New(dst, e.name, e.string_data, parent=dst.root)   # (a rebuilt item: one stamp)
     os.makedirs(os.path.dirname(dst_path), exist_ok=True); dst.save()
-    return dict(sex=sex, verts=len(uv), unknown=int((pr["kind"] < 0).sum()))
+    return dict(sex=sex, verts=len(uv), unknown=int((pr["kind"] < 0).sum()), twin=pr.get("twin"))
 
 
 # ------------------------------------------------------------------------------------------------------------------------------- the layers' normal map
@@ -987,9 +1299,8 @@ def _overlaps(uv, T, scale):
     buf = np.full((H, W), -1, np.int32); pairs = set()
     e = q[T]; ar = np.abs(_signed_area(q, T)); lmax = np.max(np.linalg.norm(e - np.roll(e, 1, axis=1), axis=2), 1)
     thick = ar * 2 / np.maximum(lmax, 1e-9) >= 1.5                              # slivers thinner than 1.5 texels cover (almost) nothing: not counted
-    for ti, t in enumerate(T):
-        if not thick[ti]: continue
-        c = q[t].mean(0); pts = c + (q[t] - c) * 0.85; x0, y0 = np.floor(pts.min(0)).astype(int); x1, y1 = np.ceil(pts.max(0)).astype(int) + 1
+    for ti, t in enumerate(T):                                                  # (slivers too since 11-24: the exact _clip_area in _layout_bad judges the pairs;
+        c = q[t].mean(0); pts = c + (q[t] - c) * 0.85; x0, y0 = np.floor(pts.min(0)).astype(int); x1, y1 = np.ceil(pts.max(0)).astype(int) + 1   # (skipped, a repair could move them over another part unseen)
         im = Image.new("1", (x1 - x0, y1 - y0), 0); ImageDraw.Draw(im).polygon([tuple(x - (x0, y0)) for x in pts], fill=1)   # only the triangle's own box
         m = np.asarray(im)
         if not m.any(): continue
@@ -1019,17 +1330,18 @@ def untangle(P, T, uv, scale, rounds=12, log=print):
     log("    %d far-apart triangle pairs still overlap" % len(far(_overlaps(uv, T, scale)))); return uv
 
 
-FAR_UNITS = 2.5                                                      # texels shared by places farther apart than this (a small brush's reach) count as broken
+FAR_UNITS = 0.15                                                     # texels shared by places farther apart than this count as broken (2.5 until 11-24: the 3D brush
+                                                                     # paints 0.01-unit lines; whatever two places share shows at both - stray marks)
 def _layout_bad(P, T, px, scale, real, a3, cen):
     """(score, bad triangles): folded, squashed (< 10 % of the true area) and triangles sharing texels with a place more than a unit away"""
     sa = _signed_area(px, T); sg = np.sign(np.median(sa[real]))
     bad = real & ((np.sign(sa) != sg) | (np.abs(sa) < 0.1 * a3 * scale * scale)); far = np.zeros(len(T), bool)
-    for a_, b_ in _overlaps(px, T, 1.0):
-        if np.linalg.norm(cen[a_] - cen[b_]) * 1.087 > FAR_UNITS: far[a_] = far[b_] = True
-    return int(bad.sum() + far.sum()), bad | far
+    for a_, b_ in _overlaps(px, T, 1.0):                                       # (the 1-texel raster only proposes pairs: neighbours share its edge texels)
+        if np.linalg.norm(cen[a_] - cen[b_]) * 1.087 > FAR_UNITS and _far_pair(P, T, px, a_, b_): far[a_] = far[b_] = True
+    return int(3 * bad.sum() + far.sum()), bad | far                          # a fold weighs 3: a repair never trades one for a little less overlap (11-24)
 
 
-def repair_chart(P, T, px, scale, rings=(2, 4, 7, 11), rounds=4, log=None):
+def repair_chart(P, T, px, scale, rings=(2, 4, 7, 11), rounds=4, log=None, xlim=None):
     """local repair of a strip chart's layout (px, full-size texels): triangles that fold, are squashed or share texels with a far place are re-flattened with a
     few rings around them (ARAP, true shapes) while everything else stays where it is; an attempt is kept only when it leaves fewer bad triangles (a
     freed patch can drift over another part, 11-12). Coils and the root bend cannot be measured cleanly from a centre line. -> px"""
@@ -1048,7 +1360,8 @@ def repair_chart(P, T, px, scale, rings=(2, 4, 7, 11), rounds=4, log=None):
             pins = {i: px[i] / scale for i in range(len(P)) if i not in free}
             if len(pins) < 3: continue
             cand = arap(P, T, px / scale, iters=70, pins=pins, hold=0.02) * scale
-            sc, bd = _layout_bad(P, T, cand, scale, real, a3, cen)
+            if xlim is not None and ((cand[:, 0] < xlim[0]).any() or (cand[:, 0] > xlim[1]).any()): continue   # out of its half (the squeezed male roots
+            sc, bd = _layout_bad(P, T, cand, scale, real, a3, cen)                                          # grew over the other lekku, 11-24)
             if sc < best[0]: best = (sc, (cand, bd))
         if best[1] is None: break
         score, (px, bad) = best[0], best[1]
@@ -1083,7 +1396,7 @@ def _layout_of(path, sex):
         X = np.asarray(lk.verts, float); uv, pr, (src, T2) = marking_uv(X, np.asarray(lk.tris, int), np.asarray(lk.uvs, float), sex)
         from scipy.spatial import cKDTree
         strip = pr["kind"] == 0; tree = cKDTree(X[strip]) if strip.any() else None
-        _TWINS[path] = dict(X=X, uv=uv, ch=pr["chart"], src=src, T2=T2, tree=tree)
+        _TWINS[path] = dict(X=X, T=np.asarray(lk.tris, int), uv=uv, ch=pr["chart"], src=src, T2=T2, tree=tree, pr=pr)
     return _TWINS[path]
 
 
@@ -1118,6 +1431,9 @@ def marking_uv_twin(X, T, UV, sex, candidates=()):
     tw = find_twin(X, pr["kind"], sex, candidates) if len(candidates) else None
     if tw is None: return uv, pr, (src, T2)
     L = _layout_of(tw, sex); from scipy.spatial import cKDTree
+    if L["X"].shape == X.shape and np.array_equal(L["T"], T) and np.allclose(L["X"], X, atol=1e-5):   # the same mesh (unify_lekku, 11-24): the twin's layout as it is
+        import copy as _cp; pr2 = _cp.deepcopy(L["pr"]); pr2["twin"] = os.path.basename(tw) + " (same mesh)"
+        return L["uv"].copy(), pr2, (L["src"].copy(), L["T2"].copy())
     tch = pr["chart"][T2[:, 0]]; Lch = L["ch"][L["T2"][:, 0]]; cpx = uv[T2].copy(); moved = 0
     for c_ in (-1, 1):
         tm = np.where(tch == c_)[0]; lt = np.where(Lch == c_)[0]
@@ -1158,4 +1474,4 @@ def marking_uv_twin(X, T, UV, sex, candidates=()):
             if kk not in key: key[kk] = len(nsrc); nsrc.append(v); nuv.append(cpx[ti, j]); nch.append(int(tch[ti]))
             T3[ti, j] = key[kk]
     pr = dict(pr); pr["chart"] = np.asarray(nch); pr["twin"] = os.path.basename(tw) + " " + "".join("LR"[c > 0] for c in kept); pr["twin_tris"] = moved
-    return np.asarray(nuv), pr, (np.asarray(nsrc), T3)
+    return _weld_uv(X, np.asarray(nuv), np.asarray(nsrc)), pr, (np.asarray(nsrc), T3)

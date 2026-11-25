@@ -152,7 +152,17 @@ def add_relief(rgba, height, strength=1.0):
     if h.shape != (H, W):
         from PIL import Image
         h = np.asarray(Image.fromarray(h).resize((W, H), Image.BILINEAR), np.float32)
-    n2 = LD.to_normals(h * float(strength), LM.K * W / LM.TEX_W)
-    n1 = rgba[..., :3].astype(np.float32) / 127.5 - 1.0
-    n = np.dstack([n1[..., 0] + n2[..., 0], n1[..., 1] + n2[..., 1], n1[..., 2] * n2[..., 2]]); n /= np.maximum(np.linalg.norm(n, axis=2, keepdims=True), 1e-9)
-    out = np.array(rgba, np.uint8, copy=True); out[..., :3] = np.clip((n + 1.0) * 127.5 + 0.5, 0, 255).astype(np.uint8); return out
+    h = h * float(strength); px = LM.K * W / LM.TEX_W
+    out = np.array(rgba, np.uint8, copy=True)
+    live = np.flatnonzero(h.any(axis=1))                                         # rows with relief: the rest keep the layer normal as it is (11-24: a 4x
+    if not len(live): return out                                                 # preview took 6 s on the whole picture; the creases cover a part of it)
+    lo, hi = max(int(live[0]) - 1, 0), min(int(live[-1]) + 2, H); CH = 512
+    for y0 in range(lo, hi, CH):                                                  # in row chunks with one row of halo: np.gradient's central differences
+        y1 = min(y0 + CH, hi); a, b = max(y0 - 1, 0), min(y1 + 1, H)             # match the whole picture's (its own edge rows stay one-sided)
+        hc = h[a:b]
+        if not hc.any(): continue
+        n2 = LD.to_normals(hc, px)[y0 - a:y1 - a]
+        n1 = rgba[y0:y1, :, :3].astype(np.float32) / 127.5 - 1.0
+        n = np.dstack([n1[..., 0] + n2[..., 0], n1[..., 1] + n2[..., 1], n1[..., 2] * n2[..., 2]]); n /= np.maximum(np.linalg.norm(n, axis=2, keepdims=True), 1e-9)
+        out[y0:y1, :, :3] = np.clip((n + 1.0) * 127.5 + 0.5, 0, 255).astype(np.uint8)
+    return out

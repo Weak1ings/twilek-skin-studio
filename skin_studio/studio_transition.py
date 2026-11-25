@@ -51,6 +51,12 @@ class Transition:
 
     def __init__(self, shell_X, shell_T, shell_UV, head_Q, head_T, head_UV, head_dif, size):
         X, T = np.asarray(shell_X, float), np.asarray(shell_T)
+        def uv_per_unit(P, Tr, UV):                                                               # texture coordinates per unit of surface (whole mesh)
+            P, Tr, UV = np.asarray(P, float), np.asarray(Tr), np.asarray(UV, float)
+            a3 = 0.5 * np.linalg.norm(np.cross(P[Tr[:, 1]] - P[Tr[:, 0]], P[Tr[:, 2]] - P[Tr[:, 0]]), axis=1)
+            e1, e2 = UV[Tr[:, 1]] - UV[Tr[:, 0]], UV[Tr[:, 2]] - UV[Tr[:, 0]]; a2 = 0.5 * np.abs(e1[:, 0] * e2[:, 1] - e1[:, 1] * e2[:, 0])
+            return float(np.sqrt(a2.sum() / max(a3.sum(), 1e-12)))
+        self._shell_upu, self._head_upu = uv_per_unit(X, T, shell_UV), uv_per_unit(head_Q, head_T, head_UV)
         n = len(X); g = _weld(X); ng = g.max() + 1
         # open border of the shell (welded, so UV seams do not count) and the distance along the lekku from it
         E = np.sort(np.vstack([g[T][:, [0, 1]], g[T][:, [1, 2]], g[T][:, [2, 0]]]), axis=1); E = E[E[:, 0] != E[:, 1]]
@@ -244,7 +250,8 @@ class Transition:
         """(S, S, 3) float grain for a lekku texture of S texels: the head's own pore pattern, tiled with random flips / turns so no repeat is visible"""
         if S in self._grain: return self._grain[S]
         from PIL import Image
-        p = self._grain_patch(); B = p.shape[0]; t = max(16, int(round(B * S / float(self.head.shape[1]))))
+        p = self._grain_patch(); B = p.shape[0]                                                  # the patch resized by texels per unit (lekku / head), so its pores
+        t = max(16, int(round(B * (S * self._shell_upu) / (self.head.shape[1] * self._head_upu))))   # keep the head's size (11-23: by texture size they were ~1.7x too big)
         tile = np.stack([np.asarray(Image.fromarray(p[..., k]).resize((t, t), Image.BICUBIC)) for k in range(3)], -1)
         var = [np.rot90(tile if f == 0 else tile[:, ::-1], r) for f in (0, 1) for r in range(4)]
         rng = np.random.default_rng(7); n = int(np.ceil(S / t)); G = np.zeros((n * t, n * t, 3), np.float32)

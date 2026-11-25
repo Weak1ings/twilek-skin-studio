@@ -355,7 +355,9 @@ def add_marking_layers(nif, models, find_mesh_fn, log=print):
     h = NifFile(mesh); ly = [s for s in h.shapes if s.name == "LekkuMarking"]
     if not ly: raise SystemExit("%s has no 'LekkuMarking' shape" % mesh)
     ly = ly[0]; have = {s.name: s for s in src.shapes}
-    if all(n in have and len(have[n].verts) == len(ly.verts) and np.allclose(np.array(have[n].uvs), np.array(ly.uvs), atol=1e-6) for n in names): return False
+    if all(n in have and len(have[n].verts) == len(ly.verts) and np.allclose(np.array(have[n].uvs), np.array(ly.uvs), atol=1e-6)
+           and np.allclose(np.array(have[n].verts), np.array(ly.verts), atol=1e-4) and have[n].shader.properties.Shader_Flags_1 == ly.shader.properties.Shader_Flags_1
+           for n in names): return False          # (positions: the layer lift went to 0, 11-23; flags: decal flags dropped, 11-24)
     types = F.block_types(nif); keep = [sh for sh in src.shapes if sh.name not in names]          # earlier layer shapes are replaced
     bare = {s.name for s in keep if s.properties.shaderPropertyID == NODEID_NONE}
     tmp = nif + ".marks.nif"; dst = NifFile(); dst.initialize("SKYRIMSE", tmp, root_type=src.root.blockname, root_name=src.rootName); dst.root.flags = src.root.flags
@@ -451,6 +453,23 @@ def marking_layers_from_zip(root, main_zip, log=print):
         return z.extract(hit[0], tmp) if hit else None
     n = marking_layers_tree(root, pls, find, log)
     return n, marking_problems(root, pls)
+
+
+def lekku_from_zip(root, main_zip, log=print):
+    """refresh_by_shape for every FaceGen head under `root` (a follower package): the lekku shape becomes the mesh its head part has in the main release zip
+    (1.2.0: the static styles took their physics versions' meshes; heads made before carry the old ones). -> number of heads changed"""
+    import tempfile, zipfile
+    z = zipfile.ZipFile(main_zip); tmp = tempfile.mkdtemp(); names = {n.lower(): n for n in z.namelist()}
+    pls = [z.extract(n, tmp) for n in z.namelist() if n.lower().endswith(("/weak1ing's twi'lek race.esp", "/weak1ing's twi'lek lekku physics.esp"))]
+    def find(rel):
+        hit = [n for low, n in names.items() if low.endswith("/meshes/" + rel.lower().replace("\\", "/"))]
+        return z.extract(hit[0], tmp) if hit else None
+    n = 0
+    for dp, dn, fs in os.walk(root):
+        if os.path.basename(os.path.dirname(dp)).lower() != "facegeom": continue
+        for f in fs:
+            if f.lower().endswith(".nif"): n += bool(refresh_by_shape(os.path.join(dp, f), pls, find, log))
+    return n
 
 
 def refresh_tree(plugin, files_root, facegeom_dirs, log=print):

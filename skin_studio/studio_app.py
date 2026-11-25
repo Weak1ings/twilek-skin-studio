@@ -140,6 +140,8 @@ class SettingsDialog(QDialog):
             r = PathRow(folder); cur = cfg
             for k in key.split("."): cur = cur[k]
             r.set(cur); f.addRow(label, r); self.rows[key] = r
+        self.size = QComboBox(); self.size.addItems(["8K (8192 x 8192, matches Twi'lek Race 2.0 1.2.0)", "4K (4096 x 4096, less video memory)"])
+        self.size.setCurrentIndex(1 if int(cfg.get("lekku_size") or 8192) == 4096 else 0); f.addRow("Lekku colour texture size", self.size)
         b = QPushButton("OK"); b.clicked.connect(self.accept); f.addRow(b)
 
     def apply(self):
@@ -147,6 +149,8 @@ class SettingsDialog(QDialog):
             parts = key.split("."); d = self.cfg
             for k in parts[:-1]: d = d[k]
             d[parts[-1]] = r.text()
+        size = 4096 if self.size.currentIndex() == 1 else 8192
+        if size != int(self.cfg.get("lekku_size") or 8192) or self.cfg.get("lekku_size_chosen"): self.cfg["lekku_size"] = size; self.cfg["lekku_size_chosen"] = True
 
 
 class SexPanel(QWidget):

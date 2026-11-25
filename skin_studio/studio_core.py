@@ -81,6 +81,8 @@ def default_cfg():
         "pynifly": None,
         "setup": None,                                                                       # the load order Auto reads: {"kind", "path", "profile"} (modlist.open_setup); None = where the Studio is installed
         "extra_setups": [],                                                                  # folders added by hand to the load order list
+        "lekku_size": 8192,                                                                  # the lekku colour's size: 8192 (default since 1.2.0: the mod's lekku are 8K) or 4096
+        "lekku_size_chosen": False,                                                          # True once picked in Settings (an older saved 4096 default is not kept)
         "out_dir": os.path.join(ROOT, "skin_out", "studio"),
         "assets": dict({
             # the Twi'lek head BEFORE the ear reshape (the Studio reshapes the ears itself and bakes their normals; the mod ships the reshaped head)
@@ -138,6 +140,7 @@ def load_cfg(path=None):
             v = a[k]; old_copy = isinstance(v, str) and any(os.path.normcase(os.path.join(ROOT, "data", x)) in os.path.normcase(v) for x in OBSOLETE_DATA)
             if k in OBSOLETE_ASSETS or not isinstance(v, str) or (not os.path.exists(v) and os.path.exists(d.get(k, ""))) or old_copy: a.pop(k)
         saved.get("female", {}).pop("aayla", None)
+        if not saved.get("lekku_size_chosen"): saved.pop("lekku_size", None)                  # 1.2.0: the 4K default of older settings -> the new 8K default
         merge_cfg(c, saved)
     use_fallback(c["assets"])
     return c
@@ -307,6 +310,78 @@ def tangents(X, T, UV, N):
     return np.hstack([t, w[:, None]])
 
 
+# ---------------------------------------------------------------------------------------------- the female head preparation, cached on disk (2026-11-23)
+# SM.prepare (ear detection, ear fill, ear normal bake) takes ~20 s for a 4K skin set and gives the same result until an input changes. The result is kept in
+# work/cache and reused when the key matches: every input file's size + modification time, the profile settings prepare reads, and the code that computes it
+# (the source files; in the packaged exe the exe itself). Anything else -> computed again and the cache replaced. TWILEK_NO_PREP_CACHE=1 switches it off.
+PREP_CACHE_VERSION = 1
+PREP_CODE = ("twilek_skin_match", "twilek_ear_detect", "twilek_face_tool", "make_hd_head", "lekku_snap")
+PREP_UNUSED = ("lekku", "_path", "_base", "name", "texconv", "lekku_nif")                     # profile keys prepare does not read (colour / output settings)
+PREP_MSN_UNUSED = ("lekku_blend", "blend_radius", "blend_strength")                            # the seam blend is stage 2
+# where: the packaged Studio keeps everything in its own work/ folder; run from source (the project folder, which a sync client mirrors and locks) the ~270 MB
+# cache goes to the local app data instead
+PREP_CACHE_DIR = os.path.join(WORK, "cache") if FROZEN else os.path.join(os.environ.get("LOCALAPPDATA") or WORK, "Twilek Skin Studio", "cache")
+
+
+def _code_sig():
+    import hashlib, importlib.util
+    h = hashlib.sha1(b"prep %d" % PREP_CACHE_VERSION)
+    for m in PREP_CODE:
+        sp = importlib.util.find_spec(m); f = sp.origin if sp else None
+        if f and f.endswith(".py") and os.path.isfile(f):
+            with open(f, "rb") as fh: h.update(fh.read())
+        else: h.update(m.encode())
+    if FROZEN:
+        st = os.stat(sys.executable); h.update(b"exe %d %d" % (st.st_size, st.st_mtime_ns))
+    return h.hexdigest()
+
+
+def prep_key(p):
+    """the cache key of SM.prepare(p): settings it reads + the stat of every file named in them + the code"""
+    q = {k: v for k, v in p.items() if k not in PREP_UNUSED}
+    q["msn"] = {k: v for k, v in (p.get("msn") or {}).items() if k not in PREP_MSN_UNUSED}
+    files = {}
+    def walk(v):
+        if isinstance(v, dict):
+            for x in v.values(): walk(x)
+        elif isinstance(v, (list, tuple)):
+            for x in v: walk(x)
+        elif isinstance(v, str) and os.path.isabs(v) and os.path.isfile(v):
+            st = os.stat(v); files[os.path.normcase(os.path.abspath(v))] = [st.st_size, st.st_mtime_ns]
+    walk(q)
+    return json.dumps({"code": _code_sig(), "profile": q, "files": files}, sort_keys=True, default=str)
+
+
+def prep_cached(p, compute, name, log=print):
+    """compute() -> state, or the state kept in work/cache/<name>.pkl when its key matches prep_key(p)"""
+    import pickle
+    if os.environ.get("TWILEK_NO_PREP_CACHE"): return compute()
+    path = os.path.join(PREP_CACHE_DIR, name + ".pkl")
+    try: key = prep_key(p)
+    except Exception as e: log("prepare cache: not used (%s)" % e); return compute()
+    if os.path.exists(path):
+        try:
+            with open(path, "rb") as fh: k0 = pickle.load(fh); st = pickle.load(fh) if k0 == key else None    # the key first: a stale cache is not read further
+            if st is not None: log("prepared head loaded from the cache (inputs unchanged)"); return st
+            log("prepare cache: an input, a setting or the program changed - preparing again")
+        except Exception as e: log("prepare cache: unreadable (%s) - preparing again" % e)
+    st = compute()
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True); tmp = path + ".tmp"
+        with open(tmp, "wb") as fh: pickle.dump(key, fh, protocol=pickle.HIGHEST_PROTOCOL); pickle.dump(st, fh, protocol=pickle.HIGHEST_PROTOCOL)
+        import time
+        for i in range(20):                                                                   # a virus scanner / sync client may hold the fresh file for a moment
+            try: os.replace(tmp, path); break
+            except PermissionError:
+                if i == 19: raise
+                time.sleep(0.25)
+    except Exception as e:
+        log("prepare cache: not saved (%s)" % e)
+        try: os.remove(path + ".tmp")
+        except OSError: pass
+    return st
+
+
 class Session:
     """Holds the loaded geometry and the cached results of the stages for both sexes."""
 
@@ -380,7 +455,8 @@ class Session:
         self.check_assets(sex)
         with self.lock:
             if sex == "female":
-                p = self.female_profile(); st = SM.prepare(p, self.NifFile, bc7_diffuse=bool(p["diffuse_bc7"]), log=log); st["profile"] = p
+                p = self.female_profile()
+                st = prep_cached(p, lambda: SM.prepare(p, self.NifFile, bc7_diffuse=bool(p["diffuse_bc7"]), log=log), "prepare_female", log=log); st["profile"] = p
                 st["head_file_dif"] = st["dif"]; self.state["female"] = st; self.shell["female"] = None
             else:
                 c, a = self.cfg["male"], self.cfg["assets"]
@@ -479,7 +555,7 @@ class Session:
     def colour(self, sex, size=None, gain_mult=None, saturation=None, brightness=None, transition=None, reach=None, detail=None, grain=None, smooth=None, rgba=False,
                regional=None, regional_width=None):
         """-> (lekku color uint8 RGB (RGBA with rgba=True: transparent outside the pieces), final gain, auto gain); size None = the mod's texture size"""
-        c = self.cfg[sex]; size = size or self.FULL
+        c = self.cfg[sex]; size = size or int(self.cfg.get("lekku_size") or self.FULL)              # settings 'lekku_size': 4096 (default) or 8192 (8K lekku, 11-23)
         auto = self.auto_gain(sex); g = auto * np.array(c["gain_mult"] if gain_mult is None else gain_mult, float)
         base = self.lekku_base(sex, size)
         out = SM.tweak(np.clip(base * g, 0, 255), c["saturation"] if saturation is None else saturation, c["brightness"] if brightness is None else brightness)
@@ -573,7 +649,7 @@ class Session:
             if progress: progress(0.6)
             lk, g, auto = self.colour(sex, rgba=True); self.cfg[sex]["built_gain_mult"] = [float(x) for x in self.cfg[sex]["gain_mult"]]      # what the files in game were made with (the point matcher corrects from here)
             log("  lekku gain: auto %s x manual -> %s" % (np.round(auto, 3).tolist(), np.round(g, 3).tolist()))
-            save(lk, "FemaleLekku" if sex == "female" else "MaleLekku", tex, tc, "BC7_UNORM")          # the mod's name and layout (texture_names, lekku_uv), 4096
+            save(lk, "FemaleLekku" if sex == "female" else "MaleLekku", tex, tc, "BC7_UNORM")          # the mod's name and layout (texture_names, lekku_uv), lekku_size
             if progress: progress(0.8)
             for j in jobs: j.result()                                                             # a texconv failure is raised here
         if progress: progress(1.0)

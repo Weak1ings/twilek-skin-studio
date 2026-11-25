@@ -26,6 +26,7 @@ PATCH_U = 1.6                                            # patch size (units)
 COVER = 3.0                                              # how many patches overlap a point on average
 BASE_SIGMA_U = 0.9                                       # the base colour is smoothed over this many units
 CAVITY = 0.08                                            # darkening at the deepest folds
+CAVITY_REF = 0.004                                       # game units: a dip this deep gets the full CAVITY (the old wrinkle folds were 0.01-0.026 deep)
 SEED = 11
 _HGT = {}
 
@@ -117,8 +118,9 @@ def detail_layer(head_rgb, sex, size):
     P = LU.plan(sex); D = P["D"] * size / LU.SIZE
     hp, mask = donor(head_rgb, sex, D); frames, capf = detail_frames(P, D, sex, hp, mask)              # skin detail from the head
     det, used, _ = LD.render_layout(P, size, sex, frames, capf)
-    Hgt, _ = heights(sex, size); c = F.gauss(Hgt, 3.0) - Hgt; c99 = max(float(np.percentile(c[used], 99)), 1e-9)   # folds: darker / warmer where the height field dips
-    k = np.clip(c / c99, 0, 1)[..., None] * CAVITY * np.array([0.85, 1.05, 1.2], np.float32)
+    Hgt, _ = heights(sex, size); c = F.gauss(Hgt, 3.0 * size / 4096) - Hgt                       # folds: darker / warmer where the height field dips
+    k = np.clip(c / CAVITY_REF, 0, 1)[..., None] * CAVITY * np.array([0.85, 1.05, 1.2], np.float32)   # fixed depth scale (11-23): scaled to the map's own deepest
+                                                                                                    # 1 % it made the ring-free lekku's tiny pits full-depth folds: dark blotches
     return det, k, used
 
 

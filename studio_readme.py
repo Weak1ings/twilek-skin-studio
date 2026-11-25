@@ -42,6 +42,7 @@ HOW TO USE
      "Transition" carries the head's own color variation (a darker temple, blush ...) onto the base of the lekku so the hairline has no step; "reach" is how far down the lekku it fades out (up to 60 units),
      "detail" adds the head's fine detail near the hairline, and "Skin grain" lays the head's pore pattern over the whole lekku so it is not a flat color. "Paint ear" lets you mark the human ear by hand
      on the 3D head. If a match that is right on the top of the head is off at the sides: raise Transition to 1 and reach to 25-40.
+     The lekku colour is built at 8K (8192 x 8192) like the mod's own; Settings offers 4K for less video memory.
      "Lekku style" (female and male): picks the style the 3D view shows and whose shape the head normals are blended toward. The textures are the same for every style.
      "Save project..." / "Load project..." store and restore all settings (folders, sliders, options) as a .json file; the program also remembers the last settings by itself when it is closed.
      "Auto match the lekku to the head" (top of the Lekku color group) does most of this for you: it takes pairs of points along the whole hairline (the lekku just inside it, the head just below it), compares
@@ -69,12 +70,13 @@ LEKKU MARKINGS (for the 'Lekku markings' option of Twi'lek Race 2.0)
     tip"). "Around" makes it go all the way round, only over the outer (visible) side, only the inner side, or a stripe. "+ Scalp" covers the scalp from the
     lekku roots up. Every region: both lekku (mirrored), the left or the right one; a fill (solid, speckles, rings, lines); a soft or wavy edge; a strength;
     Add or Cut (a Cut removes what the regions above it painted). "Quick start" adds ready-made regions (also "Creases": the lekku's wrinkles as a fill, with their own controls - a crease look to start from, then density, irregular spacing, width, depth, how far round they wrap, how softly their ends fade, rotation round the lekku and its spread, tilt, waviness, variation and relief; "Variation" and "same on both lekku" give other random creases; limit them to a band or the outer side with the region's settings) (painted tips, bands, freckles, two-tone ...).
-  * Brush: paint or erase directly on the 3D lekku (right drag turns the view, middle drag moves it).
-  * Picture: a picture painted in another program (PNG, DDS, TGA, JPG; 1024 x 4096, the markings layout: left half = the left lekku, the scalp on top) is
+  * Brush: paint or erase directly on the 3D lekku with the tools on the right (pencil, eraser, line, arc, fill; undo / redo); right drag turns the view,
+    middle drag moves it. 'Paint both sides' mirrors each stroke onto the other lekku; Left -> Right / Right -> Left copies a whole side.
+  * Picture: a picture painted in another program (PNG, DDS, TGA, JPG; 2048 x 8192 or 1024 x 4096, the markings layout: left half = the left lekku, the scalp on top) is
     used as the starting shape: its alpha, or its brightness when it has none (white = marking). Existing marking .dds files open the same way.
     "Save painting guide..." writes the layout of the shown style as a picture to paint over.
-  * Export: choose the mod folder (the output folder by default), a pack name, a marking name and the size: 1024 x 4096 (standard), 2048 x 8192 (double:
-    sharper in close-ups, four times the file size) or 512 x 2048. Every size fits the same lekku meshes. It writes
+  * Export: choose the mod folder (the output folder by default), a pack name, a marking name and the size: 2048 x 8192 (the default, the starter markings'
+    size), 4096 x 16384 (the sharpest), 1024 x 4096 or 512 x 2048. Every size fits the same lekku meshes. It writes
     textures/Actors/Character/Overlays/Twilek Lekku/<pack>/<marking>.dds and the _Dark / _Light brightness versions the game needs for dark and light colours.
     Enable that folder as a mod after Twi'lek Race 2.0: the marking is in RaceMenu's Lekku Layer pattern sliders as '<pack>: <marking>'.
   * "Save design..." keeps the regions, the brush and the picture (.json + .png) to change later.

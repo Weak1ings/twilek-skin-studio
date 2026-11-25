@@ -112,6 +112,8 @@ SLOTS = ("head.diffuse", "head.msn", "head.sk", "shell.diffuse", "shell.msn", "m
 
 def to_qimage(rgb: np.ndarray) -> QImage:
     h, w = rgb.shape[:2]
+    if rgb.dtype == np.uint8 and rgb.ndim == 3 and rgb.shape[2] == 4 and rgb.flags.c_contiguous:          # already RGBA: one copy, not two (4096 x 16384 markings)
+        return QImage(rgb.data, w, h, 4 * w, QImage.Format.Format_RGBA8888).copy()
     rgba = np.empty((h, w, 4), np.uint8); rgba[..., :3] = rgb[..., :3]; rgba[..., 3] = rgb[..., 3] if rgb.shape[2] == 4 else 255
     return QImage(rgba.data, w, h, 4 * w, QImage.Format.Format_RGBA8888).copy()
 
@@ -127,14 +129,29 @@ class _Ring(QWidget):
     """transparent overlay that draws the brush circle (a child widget: no QPainter work inside the GL paint)"""
 
     def __init__(self, parent):
-        super().__init__(parent); self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents); self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground); self.c = None; self.r = 0.0; self.hide()
+        super().__init__(parent); self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents); self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground); self.c = None; self.r = 0.0; self.path = None; self.hide()
 
     def set(self, c, r): self.c, self.r = c, r; self.setGeometry(self.parentWidget().rect()); self.show(); self.raise_(); self.update()
 
+    def set_path(self, pts):
+        """the line / arc tool's preview (screen points) or None"""
+        self.path = pts; self.setGeometry(self.parentWidget().rect()); self.show(); self.raise_(); self.update()
+
     def paintEvent(self, e):
+        if self.path:
+            p = QPainter(self); p.setRenderHint(QPainter.RenderHint.Antialiasing)
+            for pen in (QPen(QColor(0, 0, 0, 200), 3.5), QPen(QColor(255, 220, 90, 240), 1.5, Qt.PenStyle.DashLine)):
+                p.setPen(pen); p.drawPolyline(self.path)
+            p.end()
         if self.c is None: return
         p = QPainter(self); p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        p.setPen(QPen(QColor(0, 0, 0, 200), 3.0)); p.drawEllipse(self.c, self.r, self.r); p.setPen(QPen(QColor(255, 255, 255, 235), 1.5)); p.drawEllipse(self.c, self.r, self.r); p.end()
+        p.setPen(QPen(QColor(0, 0, 0, 200), 3.0)); p.drawEllipse(self.c, self.r, self.r); p.setPen(QPen(QColor(255, 255, 255, 235), 1.5)); p.drawEllipse(self.c, self.r, self.r)
+        if self.r < 5.0:                                                     # a tiny brush (11-24): a cross-hair around the circle so the cursor stays visible
+            x, y, g = self.c.x(), self.c.y(), self.r + 3.0
+            for pen in (QPen(QColor(0, 0, 0, 200), 3.0), QPen(QColor(255, 255, 255, 235), 1.5)):
+                p.setPen(pen)
+                for a, b in (((x - g - 6, y), (x - g, y)), ((x + g, y), (x + g + 6, y)), ((x, y - g - 6), (x, y - g)), ((x, y + g), (x, y + g + 6))): p.drawLine(QPointF(*a), QPointF(*b))
+        p.end()
 
 
 class SkinView(QOpenGLWidget):
@@ -156,12 +173,17 @@ class SkinView(QOpenGLWidget):
         self.flat = False; self.show_normals = False
         self.background = QColor("#202329")
         self.yaw, self.pitch, self.distance = 0.0, 8.0, 60.0
+        self.roll = 0.0                                   # degrees the picture is turned about the line of sight (markings: a lekku can lie across, 11-24)
+        self.shape_tool = None                            # paint mode: 'line' / 'arc' = left drag draws a straight line / an arc (preview first, 11-24)
+        self._shape = None
+        self.setFocusPolicy(Qt.FocusPolicy.ClickFocus)    # keys (Space, [ ], Esc, Ctrl+Z) reach the window's shortcuts, not a number box that had the focus
         self.target = np.array([0.0, 0.0, 0.0], np.float32); self.radius = 30.0
         self._home = (0.0, 8.0, self.target.copy(), 60.0)
         self._drag = None; self.reset_on_double_click = True; self.paint_mode = False; self._head_geo = None; self._geo = {}; self.paint_part = "head"; self.brush_units = 2.0; self.setMouseTracking(True); self._ring = _Ring(self); self._pre = {}
         self._program = None; self._buffers = {}; self._textures = {}
         self._pending_mesh = False; self._pending_tex: dict[str, object] = {}; self._sources: dict[str, object] = {}
         self._raw: dict[str, object] = {}; self.tex_filter = None                # tex_filter(slot, rgb) -> rgb: a look laid over the textures shown (a RaceMenu preset, studio_preset)
+        self._pending_sub: list = []; self.max_texture = 16384                    # part-uploads (update_region); the GPU's largest texture side (initializeGL)
         self._failed = ""; self._initialized = False
 
     # ------------------------------------------------------------------ public API
@@ -197,6 +219,18 @@ class SkinView(QOpenGLWidget):
         else: self._sources[slot] = rgb
         self.update()
 
+    def update_region(self, slot: str, rgba: np.ndarray, box=None, mips: bool = True):
+        """rgba: the slot's whole RGBA image, already holding a change inside box (x0, y0, x1, y1): only that part goes to the GPU (a 4096 x 16384 markings
+        texture as a whole takes ~1 s; a part 0.2 ms). box None = nothing new. mips: rebuild the smaller mip levels (~0.1 s at 4096 x 16384) - off while a
+        brush stroke runs (close up the view shows level 0), on when it ends. Falls back to set_texture when the texture is not on the GPU in that size or a
+        texture filter changes this slot."""
+        tex = self._textures.get(slot)
+        if self.tex_filter is not None and self.tex_filter(slot, rgba) is not rgba: self.set_texture(slot, rgba); return
+        if tex is None or slot in self._pending_tex or (tex.width(), tex.height()) != (rgba.shape[1], rgba.shape[0]) or rgba.ndim != 3 or rgba.shape[2] != 4:
+            self.set_texture(slot, rgba); return
+        self._raw[slot] = rgba; self._sources[slot] = rgba
+        self._pending_sub.append((slot, box, mips)); self.update()
+
     def set_filter(self, fn):
         """set (or None: remove) the texture filter and show every texture through it again"""
         self.tex_filter = fn
@@ -213,13 +247,31 @@ class SkinView(QOpenGLWidget):
     def set_show_normals(self, on: bool): self.show_normals = on; self.update()
 
     def reset_view(self):
-        self.yaw, self.pitch, tgt, self.distance = self._home[0], self._home[1], self._home[2], self._home[3]
+        self.yaw, self.pitch, tgt, self.distance = self._home[0], self._home[1], self._home[2], self._home[3]; self.roll = 0.0
         self.target = np.array(tgt, np.float32); self.update()
 
     def view(self, yaw: float, pitch: float = 8.0, zoom: float = 1.0, offset=(0.0, 0.0, 0.0)):
-        """camera preset: angles, zoom (1 = the whole head in frame) and a shift of the look-at point from the head centre (model units)"""
+        """camera preset: angles, zoom (1 = the whole head in frame) and a shift of the look-at point from the head centre (model units). The roll stays"""
         self.yaw, self.pitch = yaw, pitch; self.distance = self._home[3] * zoom
         self.target = np.array(self._home[2], np.float32) + np.asarray(offset, np.float32); self.update()
+
+    def _eye(self):
+        yaw, pitch = math.radians(self.yaw), math.radians(self.pitch)
+        return self.target + np.array([math.sin(yaw) * math.cos(pitch), math.cos(yaw) * math.cos(pitch), math.sin(pitch)]) * self.distance
+
+    def _per_px(self, point):
+        """model units per screen pixel at a point (its distance from the camera)"""
+        return 2.0 * max(1e-3, float(np.linalg.norm(np.asarray(point) - self._eye()))) * math.tan(math.radians(15.0)) / max(1, self.height())
+
+    def turn(self, degrees: float):
+        """turn the picture about the line of sight (positive = anticlockwise); dragging and moving follow the turned picture"""
+        self.roll = (self.roll + degrees + 180.0) % 360.0 - 180.0; self.update()
+
+    def _unroll(self, dx, dy):
+        """a mouse movement on the turned picture -> the same movement on the unturned one (screen pixels, y down)"""
+        if not self.roll: return dx, dy
+        t = math.radians(self.roll); ex, ey = dx, -dy
+        return math.cos(t) * ex + math.sin(t) * ey, -(-math.sin(t) * ex + math.cos(t) * ey)
 
     def light_direction(self) -> np.ndarray:
         rotation, height = self.light
@@ -236,6 +288,11 @@ class SkinView(QOpenGLWidget):
         ctx = self.context()
         if ctx is None or not ctx.isValid(): self._fail("could not create an OpenGL context"); return
         self._build_program(); ctx.aboutToBeDestroyed.connect(self.release_gl)
+        try:                                                                         # the largest texture the GPU takes (the markings preview goes up to 4096 x 16384)
+            import ctypes
+            v = ctypes.c_int(0); ctypes.WinDLL("opengl32").glGetIntegerv(0x0D33, ctypes.byref(v))
+            if v.value >= 2048: self.max_texture = int(v.value)
+        except Exception: pass
 
     def _build_program(self) -> bool:
         if self._program is not None: return True
@@ -258,7 +315,7 @@ class SkinView(QOpenGLWidget):
         except RuntimeError: return
         finally:
             self._buffers, self._textures, self._program = {}, {}, None
-            self._pending_mesh = bool(self.meshes); self._pending_tex = {**self._sources, **self._pending_tex}
+            self._pending_mesh = bool(self.meshes); self._pending_tex = {**self._sources, **self._pending_tex}; self._pending_sub = []
 
     def _upload(self):
         if self._pending_mesh:
@@ -277,14 +334,28 @@ class SkinView(QOpenGLWidget):
             tex.setMinificationFilter(QOpenGLTexture.Filter.LinearMipMapLinear); tex.setMagnificationFilter(QOpenGLTexture.Filter.Linear)
             tex.setMaximumAnisotropy(8.0); tex.setWrapMode(QOpenGLTexture.WrapMode.ClampToEdge); self._textures[slot] = tex
         self._pending_tex.clear()
+        regen = set()
+        for slot, box, mips in self._pending_sub:                                    # update_region: only the changed part
+            tex, src = self._textures.get(slot), self._sources.get(slot)
+            if tex is None or src is None: continue
+            if box is not None:
+                x0, y0, x1, y1 = (int(v) for v in box); x0, y0 = max(0, x0), max(0, y0); x1, y1 = min(src.shape[1], x1), min(src.shape[0], y1)
+                if x1 > x0 and y1 > y0:
+                    tex.bind(); tex.setData(x0, y0, 0, x1 - x0, y1 - y0, 1, QOpenGLTexture.PixelFormat.RGBA, QOpenGLTexture.PixelType.UInt8, np.ascontiguousarray(src[y0:y1, x0:x1]).tobytes())
+            if mips: regen.add(slot)
+        for slot in regen:
+            tex = self._textures.get(slot)
+            if tex is not None: tex.bind(); tex.generateMipMaps()
+        self._pending_sub = []
 
     def _matrices(self, w=None, h=None):
         w, h = max(1, w or self.width()), max(1, h or self.height())
         proj = QMatrix4x4(); proj.perspective(30.0, w / h, max(0.5, self.radius * 0.05), self.radius * 40.0)
         yaw, pitch = math.radians(self.yaw), math.radians(self.pitch)
-        off = np.array([math.sin(yaw) * math.cos(pitch), math.cos(yaw) * math.cos(pitch), math.sin(pitch)])
-        eye = self.target + off * self.distance
-        view = QMatrix4x4(); view.lookAt(QVector3D(*eye), QVector3D(*self.target), QVector3D(0.0, 0.0, 1.0)); return proj, view
+        eye = self._eye(); up = (-math.sin(yaw) * math.sin(pitch), -math.cos(yaw) * math.sin(pitch), math.cos(pitch))   # turns over the top (no pole: 11-24)
+        view = QMatrix4x4(); view.lookAt(QVector3D(*eye), QVector3D(*self.target), QVector3D(*up))
+        if self.roll: r = QMatrix4x4(); r.rotate(self.roll, 0.0, 0.0, 1.0); view = r * view       # about the line of sight (eye space)
+        return proj, view
 
     def paintGL(self):
         if not self._initialized or not self._build_program(): return
@@ -388,7 +459,7 @@ class SkinView(QOpenGLWidget):
     def _paint_at(self, pos):
         r = self.pick(pos, self.paint_part)
         if r is None: return None
-        hit = r[2]; self.stroke.emit(float(hit[0]), float(hit[1]), float(hit[2])); self.hit.emit((self.paint_part, r[0], r[1], hit)); return r
+        hit = r[2]; self.stroke.emit(float(hit[0]), float(hit[1]), float(hit[2])); self.hit.emit((self.paint_part, r[0], r[1], hit, (pos.x(), pos.y()), self._per_px(hit))); return r
 
     def _paint_path(self, p0, p1):
         """paint along the cursor's path from p0 to p1 in steps of about half the brush circle: a fast stroke keeps its shape (Qt sends one move per frame
@@ -398,11 +469,59 @@ class SkinView(QOpenGLWidget):
         for k in range(1, n + 1): r = self._paint_at(QPointF(p0.x() + dx * k / n, p0.y() + dy * k / n))
         self._update_ring(p1, r if r is not None else False)
 
+    # ------------------------------------------------------------------ line / arc tools
+    def cancel_shape(self):
+        if self._shape is not None: self._shape = None; self._ring.set_path(None)
+
+    @staticmethod
+    def _arc(p0, p2, p1, step=2.0):
+        """screen points of the arc from p0 through p2 to p1 (a straight line when they are in a row)"""
+        (ax, ay), (bx, by), (cx, cy) = p0, p2, p1
+        d = 2.0 * (ax * (by - cy) + bx * (cy - ay) + cx * (ay - by))
+        if abs(d) < 1e-6: return SkinView._line(p0, p1, step)
+        ux = ((ax * ax + ay * ay) * (by - cy) + (bx * bx + by * by) * (cy - ay) + (cx * cx + cy * cy) * (ay - by)) / d
+        uy = ((ax * ax + ay * ay) * (cx - bx) + (bx * bx + by * by) * (ax - cx) + (cx * cx + cy * cy) * (bx - ax)) / d
+        r = math.hypot(ax - ux, ay - uy)
+        if r > 1e5: return SkinView._line(p0, p1, step)
+        t0, t1, tb = math.atan2(ay - uy, ax - ux), math.atan2(cy - uy, cx - ux), math.atan2(by - uy, bx - ux)
+        ccw = lambda a, b: (b - a) % (2 * math.pi)
+        sweep = ccw(t0, t1) if ccw(t0, tb) <= ccw(t0, t1) else -((t0 - t1) % (2 * math.pi))
+        n = max(2, int(math.ceil(abs(sweep) * r / step)))
+        return [(ux + r * math.cos(t0 + sweep * k / n), uy + r * math.sin(t0 + sweep * k / n)) for k in range(n + 1)]
+
+    @staticmethod
+    def _line(p0, p1, step=2.0):
+        n = max(1, int(math.ceil(math.hypot(p1[0] - p0[0], p1[1] - p0[1]) / step)))
+        return [(p0[0] + (p1[0] - p0[0]) * k / n, p0[1] + (p1[1] - p0[1]) * k / n) for k in range(n + 1)]
+
+    def _shape_points(self, s, cur=None):
+        p0, p1 = s["p0"], s["p1"]
+        if self.shape_tool == "arc" and s["stage"] == "bend": return self._arc(p0, cur or s.get("p2") or p1, p1)
+        return self._line(p0, p1)
+
+    def _show_shape(self, cur=None):
+        s = self._shape
+        if s is None: self._ring.set_path(None); return
+        self._ring.set_path([QPointF(x, y) for x, y in self._shape_points(s, cur)])
+
+    def _commit_shape(self, pts):
+        """paint along the screen path (the same hits as a brush stroke), then end the stroke"""
+        self._shape = None; self._ring.set_path(None)
+        for x, y in pts: self._paint_at(QPointF(x, y))
+        self.stroke_end.emit()
+
     def mousePressEvent(self, e):
         btn = e.button(); L = btn == Qt.MouseButton.LeftButton
+        if self.paint_mode and self.shape_tool and L:                        # line: drag from start to end; arc: drag the chord, then move to bend it and click
+            pos = (e.position().x(), e.position().y())
+            if self.shape_tool == "arc" and self._shape is not None and self._shape["stage"] == "bend":
+                s = self._shape; self._commit_shape(self._arc(s["p0"], pos, s["p1"])); return
+            self._shape = dict(stage="drag", p0=pos, p1=pos); self._drag = ("shape", e.position()); self._show_shape(); return
+        if self.paint_mode and not L: self.cancel_shape()
         if self.paint_mode:                                                  # left paints, right turns, middle moves
             if L: self._drag = ("paint", e.position()); self._paint_at(e.position()); return
-            self._drag = ("rotate" if btn == Qt.MouseButton.RightButton else "pan", e.position()); self.setCursor(Qt.CursorShape.ClosedHandCursor); return
+            roll = btn == Qt.MouseButton.RightButton and e.modifiers() & Qt.KeyboardModifier.ControlModifier   # Ctrl + right drag: turn the picture
+            self._drag = ("roll" if roll else "rotate" if btn == Qt.MouseButton.RightButton else "pan", e.position()); self.setCursor(Qt.CursorShape.ClosedHandCursor); return
         pan = btn in (Qt.MouseButton.RightButton, Qt.MouseButton.MiddleButton) or (L and e.modifiers() & Qt.KeyboardModifier.ShiftModifier)
         self._drag = ("pan" if pan else "rotate", e.position()); self.setCursor(Qt.CursorShape.ClosedHandCursor)
 
@@ -413,30 +532,47 @@ class SkinView(QOpenGLWidget):
         elif r is None: r = self.pick(pos, self.paint_part) if (self.paint_mode and pos is not None) else None
         if r is None: self._ring.hide(); return
         hit = r[2]
-        yaw, pitch = math.radians(self.yaw), math.radians(self.pitch)
-        eye = self.target + np.array([math.sin(yaw) * math.cos(pitch), math.cos(yaw) * math.cos(pitch), math.sin(pitch)]) * self.distance
-        depth = max(1.0, float(np.linalg.norm(hit - eye)))
+        depth = max(1.0, float(np.linalg.norm(hit - self._eye())))
         self._ring.set(pos, self.brush_units * self.height() / (2.0 * depth * math.tan(math.radians(15.0))))
 
-    def leaveEvent(self, e): self._ring.hide()
+    def leaveEvent(self, e):
+        if self._shape is None: self._ring.hide()
+
+    def enterEvent(self, e):
+        if self.paint_mode and self.isActiveWindow(): self.setFocus(Qt.FocusReason.MouseFocusReason)     # painting: the keys go to the tools
+
+    def keyPressEvent(self, e):
+        if e.key() == Qt.Key.Key_Escape and self._shape is not None: self.cancel_shape(); return
+        super().keyPressEvent(e)
 
     def mouseMoveEvent(self, e):
         if not self._drag:
+            if self._shape is not None and self._shape["stage"] == "bend": self._show_shape((e.position().x(), e.position().y()))
             self._update_ring(e.position()); return
         mode, last = self._drag; pos = e.position(); dx, dy = pos.x() - last.x(), pos.y() - last.y(); self._drag = (mode, QPointF(pos))
+        if mode == "shape":
+            if self._shape is not None: self._shape["p1"] = (pos.x(), pos.y()); self._show_shape()
+            self._update_ring(pos); return
         if mode == "paint": self._paint_path(last, pos); return
+        if mode == "roll": self.turn(-dx * 0.45); return
         if mode == "rotate":
-            self.yaw = (self.yaw + dx * 0.45) % 360.0; self.pitch = max(-85.0, min(85.0, self.pitch + dy * 0.35))
+            dx, dy = self._unroll(dx, dy)
+            flip = -1.0 if math.cos(math.radians(self.pitch)) < 0 else 1.0             # upside down (over the top): left / right stay left / right
+            self.yaw = (self.yaw + flip * dx * 0.45) % 360.0; self.pitch = (self.pitch + dy * 0.35 + 180.0) % 360.0 - 180.0
         else:
             per_px = 2 * self.distance * math.tan(math.radians(15.0)) / max(1, self.height())
-            yaw, pitch = math.radians(self.yaw), math.radians(self.pitch)
-            left = np.array([math.cos(yaw), -math.sin(yaw), 0.0]); fwd = -np.array([math.sin(yaw) * math.cos(pitch), math.cos(yaw) * math.cos(pitch), math.sin(pitch)])
-            down = np.cross(left, fwd); self.target = (self.target + left * dx * per_px - down * dy * per_px).astype(np.float32)
+            _, view = self._matrices(); right = np.array([view.row(0).x(), view.row(0).y(), view.row(0).z()]); up = np.array([view.row(1).x(), view.row(1).y(), view.row(1).z()])
+            self.target = (self.target - right * dx * per_px + up * dy * per_px).astype(np.float32)   # the turned picture included (the view's own axes)
         self.update()
 
     def mouseReleaseEvent(self, e):
         was = self._drag[0] if self._drag else None; self._drag = None; self.unsetCursor()
         if was == "paint": self.stroke_end.emit()
+        if was == "shape" and self._shape is not None:
+            s = self._shape
+            if math.hypot(s["p1"][0] - s["p0"][0], s["p1"][1] - s["p0"][1]) < 3.0: self.cancel_shape(); return      # a click: nothing drawn
+            if self.shape_tool == "arc": s["stage"] = "bend"; s["p2"] = None; self._show_shape(); return
+            self._commit_shape(self._line(s["p0"], s["p1"]))
 
     def mouseDoubleClickEvent(self, e):
         if self.reset_on_double_click: self.reset_view()

@@ -5,7 +5,7 @@ usage: python tools/zip_studio.py [studio folder] [zip] [version]      (build th
 import os, sys, zipfile
 HERE = os.path.dirname(os.path.abspath(__file__)); ROOT = os.path.normpath(os.path.join(HERE, ".."))
 src = sys.argv[1] if len(sys.argv) > 1 else os.path.join(HERE, "Twilek Skin Studio")
-VERSION = sys.argv[3] if len(sys.argv) > 3 else "1.1.0"
+VERSION = sys.argv[3] if len(sys.argv) > 3 else "1.2.0"
 dst = sys.argv[2] if len(sys.argv) > 2 else os.path.join(ROOT, "Twi'lek Skin Studio - %s.zip" % VERSION)
 if not os.path.exists(os.path.join(src, "TwilekSkinStudio.exe")): raise SystemExit("not built: " + src)
 INFO = ("<fomod>\n  <Name>Twi'lek Skin Studio</Name>\n  <Author>Weak1ings</Author>\n  <Version>%s</Version>\n  <Website>https://github.com/Weak1ings/twilek-skin-studio</Website>\n"
