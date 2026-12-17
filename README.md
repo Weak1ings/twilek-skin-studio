@@ -10,13 +10,21 @@ Vortex, or into the game's Data folder without a mod manager, and reads the Twi'
 
 ## Screenshots
 
-![The Studio with a female skin set loaded: the lekku colour matched to the head, with the lekku normal map and skin detail in the 3D preview](docs/images/studio-female-side.jpg)
+![The main window after Auto match: the female head and lekku at the hairline, with the matching result reported under the button](docs/images/studio-female-hairline.jpg)
 
-![The hairline view after Auto match: the matching result is reported under the button](docs/images/studio-female-hairline.jpg)
+![Match by points: pairs of skin and lekku points picked in the lit 3D view, and the correction they give for the gain sliders](docs/images/studio-match-by-points.jpg)
 
 ![The male tab: a male skin set with the Male Back Regular lekku](docs/images/studio-male-back.jpg)
 
-![Manual Skin Tone matching process](docs/images/studio-male-tonematching.jpg)
+### Lekku markings
+
+![The Lekku markings window: regions, the picture import and export on the left, the 3D lekku in the middle, the painting tools on the right](docs/images/markings-window.jpg)
+
+![A RaceMenu preset shown for matching: its skin tone, face paint and lekku markings, with a new right-sided marking made of bands, cuts and speckles drawn on top](docs/images/markings-preset.jpg)
+
+![Hand painting with the 3D brush, close up on the scalp: a small hard brush for fine lines, exported at 4096 x 16384](docs/images/markings-brush.jpg)
+
+![The same hand-painted marking in game, coloured with the 'Lekku Layer' face paint](docs/images/markings-in-game.jpg)
 
 ## Layout
 
