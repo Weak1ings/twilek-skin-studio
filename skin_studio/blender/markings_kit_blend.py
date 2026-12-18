@@ -35,6 +35,9 @@ for sex in ("female", "male"):
     p = str(d[sex + "_skin"])
     if p and os.path.exists(p):
         im = bpy.data.images.load(p); im.name = sex.capitalize() + " lekku skin"; im.pack(); skins[sex] = im
+        for path in ("//" + "_" * 1000, "//%s lekku skin.png" % sex):              # not the path on the computer that made the kit (the filler first: Blender
+            im.filepath_raw = path                                                 # keeps the end of a longer old path in the file)
+            for pf in im.packed_files: pf.filepath = path
 
 
 def material(sex):
@@ -98,5 +101,9 @@ try:
 except Exception: pass
 for o in bpy.data.objects: o.select_set(False)
 bpy.context.view_layer.objects.active = first; first.select_set(True)
+for sc in bpy.data.screens:                                                      # file browsers keep the user's Documents folder
+    for ar in sc.areas:
+        for sp in ar.spaces:
+            if sp.type == "FILE_BROWSER" and sp.params is not None: sp.params.directory = b"_" * 1000; sp.params.directory = b"//"
 bpy.ops.wm.save_as_mainfile(filepath=os.path.join(OUT, "Lekku Markings Kit.blend"), compress=True)
 print("KIT OK", os.path.join(OUT, "Lekku Markings Kit.blend"), len(names), "styles")
