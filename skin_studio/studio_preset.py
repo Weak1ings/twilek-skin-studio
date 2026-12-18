@@ -264,18 +264,23 @@ def marking_layers(preset, hair, resolver, size=(MK.TEX_W // 2, MK.TEX_H // 2)):
     return out
 
 
-def composite_marks(layers, design=None, design_rgb=None, replace=None, size=(MK.TEX_W // 2, MK.TEX_H // 2)):
-    """RGBA uint8 of the markings preview: the preset's layers (layer 'replace' swapped for the design) and the design on top when it replaces none"""
-    W, H = size; C = np.zeros((H, W, 3), np.float32); A = np.zeros((H, W), np.float32); done = False
+def composite_marks(layers, design=None, design_rgb=None, replace=None, size=(MK.TEX_W // 2, MK.TEX_H // 2), box=None):
+    """RGBA uint8 of the markings preview: the preset's layers (layer 'replace' swapped for the design) and the design on top when it replaces none.
+    box = (x0, y0, x1, y1): that part only (the design is already cut to it, the layers are whole)"""
+    W, H = size if box is None else (box[2] - box[0], box[3] - box[1]); sl = np.s_[:, :] if box is None else np.s_[box[1]:box[3], box[0]:box[2]]; C = [np.zeros((H, W), np.float32) for _ in range(3)]; A = np.zeros((H, W), np.float32); done = False
     seq = []
     for n, col, cov, *_ in layers:
         if replace == n and design is not None: seq.append((design_rgb, design)); done = True
-        else: seq.append((col, cov))
+        else: seq.append((col, cov[sl]))
     if design is not None and not done: seq.append((design_rgb, design))
-    for col, cov in seq:                                                           # 'over' compositing, premultiplied
-        a = np.clip(cov, 0, 1)[..., None]; C = np.asarray(col, np.float32) * a + C * (1 - a); A = a[..., 0] + A * (1 - a[..., 0])
-    nz = A > 1e-6; C[nz] = C[nz] / A[nz, None]
-    out = np.empty((H, W, 4), np.uint8); out[..., :3] = (np.clip(C, 0, 1) * 255 + 0.5).astype(np.uint8); out[..., 3] = (np.clip(A, 0, 1) * 255 + 0.5).astype(np.uint8)
+    for col, cov in seq:                                                           # 'over' compositing, premultiplied; a channel at a time (contiguous: ~4x faster)
+        if not cov.any(): continue
+        a = np.clip(cov, 0, 1).astype(np.float32, copy=False); r = 1 - a
+        for k in range(3): C[k] = np.float32(col[k]) * a + C[k] * r
+        A = a + A * r
+    D = np.where(A > 1e-6, A, np.float32(1)); out = np.empty((H, W, 4), np.uint8)
+    for k in range(3): out[..., k] = (np.clip(C[k] / D, 0, 1) * 255 + 0.5).astype(np.uint8)
+    out[..., 3] = (np.clip(A, 0, 1) * 255 + 0.5).astype(np.uint8)
     return out
 
 

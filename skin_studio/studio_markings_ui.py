@@ -28,6 +28,19 @@ SIZES = (("2048 x 8192 (the starter markings' size, for the 8K lekku)", 2.0), ("
 HINT = "#9aa1ad"
 
 
+def _merge_boxes(boxes):
+    """(x0, y0, x1, y1) boxes -> the boxes around each overlapping group"""
+    out = []
+    for b in boxes:
+        b = tuple(int(v) for v in b)
+        while True:
+            hit = next((o for o in out if o[0] < b[2] and b[0] < o[2] and o[1] < b[3] and b[1] < o[3]), None)
+            if hit is None: break
+            out.remove(hit); b = (min(b[0], hit[0]), min(b[1], hit[1]), max(b[2], hit[2]), max(b[3], hit[3]))
+        out.append(b)
+    return [b for b in out if b[2] > b[0] and b[3] > b[1]]
+
+
 class _Worker(QObject):
     """runs a function in a thread; its result comes back to the GUI thread through a signal (the window never freezes while a style is laid out)"""
     done = Signal(object)
@@ -129,9 +142,10 @@ class MarkingsWindow(QMainWindow):
         self.layer = None; self.sex = None; self.style = None; self.arm = None; self.last_uv = None; self.colour = QColor(40, 30, 60); self.opacity = 1.0
         self.design_path = None; self._lekku_tex = {}; self._loading = False
         self.preview_timer = QTimer(self, singleShot=True, interval=60); self.preview_timer.timeout.connect(lambda: self.update_preview(False))
-        self.full_timer = QTimer(self, singleShot=True, interval=500); self.full_timer.timeout.connect(lambda: self.update_preview(True)); self._preset_full = None; self._preset_full_size = None
+        self.full_timer = QTimer(self, singleShot=True, interval=500); self.full_timer.timeout.connect(lambda: self.update_preview(True)); self._preset_sized = {}; self._preset_ver = 0
         self.stroke_timer = QTimer(self, singleShot=True, interval=40); self.stroke_timer.timeout.connect(lambda: self.stroke_redraw())   # brush: redraw at most every 40 ms
         self.last_pt = None; self.last_hit = None
+        self._last_brush = None; self._mirror_end = None; self._warm_worker = None
         self.tool = None; self._last_tool = "pencil"; self.undo = LayerUndo(); self._in_op = False; self._filled = False; self._fill_regions_key = None; self._fill_regions = None
         split = QSplitter(); self.setCentralWidget(split)
         left = QWidget(); lv = QVBoxLayout(left); lv.setContentsMargins(6, 6, 6, 6)
@@ -244,8 +258,12 @@ class MarkingsWindow(QMainWindow):
         self._undo_btns(); self.stroke_redraw(final=True); self.say("Redone." if redo else "Undone.")
 
     def _ensure_layers(self):
-        if self.paint is None: self.paint = np.zeros((MK.LAYER_H, MK.LAYER_W), np.uint8)
-        if self.erase is None: self.erase = np.zeros((MK.LAYER_H, MK.LAYER_W), np.uint8)
+        new = [nm for nm in ("paint", "erase") if getattr(self, nm) is None]
+        for nm in new:                                                                     # empty layers: their preview views are empty too (no whole-layer
+            setattr(self, nm, np.zeros((MK.LAYER_H, MK.LAYER_W), np.uint8))               # reduction, ~0.5 s at 2048 x 8192 on the first stroke, 12-17)
+            for size in {STROKE, self.full_size()}: self._bviews[(nm, size)] = [getattr(self, nm), np.zeros((size[1], size[0]), np.float32), []]
+        if new and self._rgba is not None:                                                 # ... and the preview shown is still right: keep it (its key names the
+            k = list(self._rgba[0]); k[4], k[5] = id(self.paint), id(self.erase); self._rgba = (tuple(k), self._rgba[1])   # layers by id, see update_preview)
 
     # ------------------------------------------------------------------ the left panel
     def _build_left(self, lv):
@@ -428,6 +446,12 @@ class MarkingsWindow(QMainWindow):
             except Exception: return None
         return self._LEKKU_N[hit[1]]
 
+    @staticmethod
+    def _warm(layer):
+        MK.warm_brush(layer)
+        try: MK.mirror_point3d(layer, np.asarray(layer["P"], float)[0])                     # (the mirror's lookups too)
+        except Exception: pass
+
     def _style_failed(self, name, text):
         self._loading_style = None; self.busy.hide(); self.say("Could not load %s: %s" % (name, text)); self._next_style()
 
@@ -441,6 +465,7 @@ class MarkingsWindow(QMainWindow):
         head = None; t = {}
         if self.owner.prepared.get(sex) and sex in self.owner.meshes: head = self.owner.meshes[sex][0]; t = self.owner.tex.get(sex, {})
         self.view.set_meshes(head, shell, frame=first or not same_sex); self.view.set_part("marks", layer)
+        w = _Worker(self); self._warm_worker = w; w.start(lambda L=layer: self._warm(L))     # the brush's helper arrays now, not on the first stroke (12-17: ~2 s)
         self.view.set_texture("marks.msn", lnorm); self._lnorm = lnorm; self._relief_key = None   # the layer's normal map (the lekku's sheen), as in game
         for slot in ("head.diffuse", "head.msn", "head.sk"): self.view.set_texture(slot, t.get(slot))
         self.view.set_texture("shell.diffuse", self.lekku_texture(sex))
@@ -470,10 +495,11 @@ class MarkingsWindow(QMainWindow):
         self.preset_layers_changed()
 
     def preset_layers_changed(self):
-        pr = getattr(self.owner, "preset", None); self.preset_layers = []
+        pr = getattr(self.owner, "preset", None); self.preset_layers = []; self._preset_sized = {}; self._preset_ver += 1
         if pr is None: self.pr_info.setText("No preset. 'Load preset…' shows a RaceMenu preset's skin tone, makeup, face paint and lekku markings, so a new marking can match them."); self.preview_timer.start(); return
         if self.pr_hair.count():
-            self.preset_layers = P.marking_layers(pr, self.pr_hair.currentData(), self.owner.preset_resolver, size=PREVIEW); self._preset_full = None
+            self.preset_layers = P.marking_layers(pr, self.pr_hair.currentData(), self.owner.preset_resolver, size=PREVIEW); self._preset_sized[PREVIEW] = self.preset_layers
+            if self.preset_layers: self._preset_at(self.full_size())               # read now, not at the first stroke (~2 s)
         lay = ", ".join("layer %d %s #%02x%02x%02x" % (n, os.path.splitext(os.path.basename(t.replace("\\", "/")))[0], *(int(round(c * 255)) for c in col)) for n, col, _, t, _ in self.preset_layers) or "none found"
         miss = self.owner.preset_look.missing if self.owner.preset_look else []
         self.pr_info.setText("Preset '%s': %d face tints, %d face paints; lekku markings: %s.%s" % (pr["name"], len(pr["tints"]), len(pr["face"]), lay,
@@ -510,28 +536,38 @@ class MarkingsWindow(QMainWindow):
             self._base = self._bases[key]; self._base_key = key
         self.update_relief(size)
         pv, ev, boxes, fresh = self._brush_view(size)
-        c = self.colour; rk = (size, self._base_key, c.rgba(), float(self.opacity), id(self.paint), id(self.erase), self.t_showneg.isChecked())
-        if not (self.preset_layers and self.pr_show.isChecked()) and self._rgba is not None and self._rgba[0] == rk and not fresh:
+        layers = self._preset_at(size, quick=not full) if self.preset_layers and self.pr_show.isChecked() else []
+        c = self.colour; rk = (size, self._base_key, c.rgba(), float(self.opacity), id(self.paint), id(self.erase), self.t_showneg.isChecked(),       # (_ensure_layers: [4], [5])
+                               (self._preset_ver, self.pr_mine.currentIndex(), full) if layers else None)
+        if self._rgba is not None and self._rgba[0] == rk and not fresh:
             rgba = self._rgba[1]                                                   # the same picture but for the strokes since: redo and upload only their box
             if boxes:
-                x0, y0 = min(b[0] for b in boxes), min(b[1] for b in boxes); x1, y1 = max(b[2] for b in boxes), max(b[3] for b in boxes)
-                rgba[y0:y1, x0:x1] = self._rgba_part(pv, ev, (x0, y0, x1, y1))
-                self.view.update_region("marks.diffuse", rgba, (x0, y0, x1, y1), mips=not stroke)
+                for b in _merge_boxes(boxes):                                      # (mirrored strokes lie far apart: not one box around both)
+                    rgba[b[1]:b[3], b[0]:b[2]] = self._marks_part(layers, pv, ev, b); self.view.update_region("marks.diffuse", rgba, b, mips=not stroke)
             elif not stroke: self.view.update_region("marks.diffuse", rgba, None, mips=True)
             return
         self._rgba = None
-        m = MK.mix(self._base, pv, ev)
-        layers = self.preset_layers
-        if layers and full:
-            if self._preset_full is None or self._preset_full_size != size:
-                self._preset_full = P.marking_layers(self.owner.preset, self.pr_hair.currentData(), self.owner.preset_resolver, size=size); self._preset_full_size = size
-            layers = self._preset_full
-        if layers and self.pr_show.isChecked():
-            rep_ = self.pr_mine.currentIndex() or None; lay = {x[0]: x for x in layers}
-            if rep_ in lay: col, cov = lay[rep_][1], m * lay[rep_][4]                                   # in that layer's colour and opacity
-            else: col, cov = np.array([self.colour.redF(), self.colour.greenF(), self.colour.blueF()], np.float32), m * self.opacity
-            self.view.set_texture("marks.diffuse", P.composite_marks(layers, cov, col, rep_ if rep_ in lay else None, size=size)); return
-        rgba = self._rgba_part(pv, ev, None, m); self.view.set_texture("marks.diffuse", rgba); self._rgba = (rk, rgba)
+        rgba = self._marks_part(layers, pv, ev); self.view.set_texture("marks.diffuse", rgba); self._rgba = (rk, rgba)
+
+    def _preset_at(self, size, quick=False):
+        """the preset's marking layers at a preview size, kept per size until the preset / its style changes. quick (the redraws before the sharp preview):
+        a size not read yet is made from the small layers instead of the files"""
+        if quick and size not in self._preset_sized:
+            k = ("quick", size); fx, fy = size[0] // PREVIEW[0], size[1] // PREVIEW[1]
+            if k not in self._preset_sized: self._preset_sized[k] = [(l[0], l[1], l[2].repeat(fy, 0).repeat(fx, 1), *l[3:]) for l in self.preset_layers]
+            return self._preset_sized[k]
+        if size not in self._preset_sized:
+            self._preset_sized[size] = P.marking_layers(self.owner.preset, self.pr_hair.currentData(), self.owner.preset_resolver, size=size)
+        return self._preset_sized[size]
+
+    def _marks_part(self, layers, pv, ev, box=None):
+        """the preview texture (or a box of it), with the preset's marking layers when shown"""
+        if not layers: return self._rgba_part(pv, ev, box)
+        m = MK.mix(self._base, pv, ev, box); size = self._base_key[0]
+        rep_ = self.pr_mine.currentIndex() or None; lay = {x[0]: x for x in layers}
+        if rep_ in lay: col, cov = lay[rep_][1], m * lay[rep_][4]                                       # in that layer's colour and opacity
+        else: col, cov = np.array([self.colour.redF(), self.colour.greenF(), self.colour.blueF()], np.float32), m * self.opacity
+        return P.composite_marks(layers, cov, col, rep_ if rep_ in lay else None, size=size, box=box)
 
     def _base_ready(self, key, base):
         if self._bg_key == key: self._bg_key = None
@@ -796,15 +832,19 @@ class MarkingsWindow(QMainWindow):
         every part of the layout - stretched, cut or not"""
         p1 = b[2]; p0 = p1 if a is None else a[2]
         kw = dict(target=1 if self.t_neg.isChecked() else 0, erase=self.tool == "eraser", on_box=lambda bx: self.undo.touch((self.paint, self.erase), bx))
-        self._dirty(MK.stamp3d(self.layer, (self.paint, self.erase), p0, p1, self.b_size.value(), self.b_hard.value(), **kw))
+        brush = (self.b_size.value(), self.b_hard.value(), kw["target"], kw["erase"])            # behind=: the last dab ended at p0 with this same brush (12-17)
+        same = a is not None and self._last_brush == brush; self._last_brush = brush
+        self._dirty(MK.stamp3d(self.layer, (self.paint, self.erase), p0, p1, brush[0], brush[1], behind=same, **kw))
         if self.t_mirror.isChecked():                                                        # the mirrored spots on the lekku, painted by the same 3D brush
             m1 = MK.mirror_point3d(self.layer, p1, b[1])                                     # (fill and the copy buttons: MK.mirror_texels, the same rule)
+            end, self._mirror_end = self._mirror_end, m1
             if m1 is None: return
             m0 = m1 if a is None else MK.mirror_point3d(self.layer, p0, a[1])
             if m0 is None or np.linalg.norm(m1 - m0) > 3.0 * np.linalg.norm(p1 - p0) + 0.25: m0 = m1      # (+0.25, 11-24: where the two sides differ
                                                                                                        # ~0.4 units the mirror slides over the facets in
                                                                                                        # 0.1-0.15 steps; +0.05 broke the line there)
-            self._dirty(MK.stamp3d(self.layer, (self.paint, self.erase), m0, m1, self.b_size.value(), self.b_hard.value(), **kw))
+            self._dirty(MK.stamp3d(self.layer, (self.paint, self.erase), m0, m1, brush[0], brush[1], behind=same and end is not None and np.allclose(m0, end), **kw))
+        else: self._mirror_end = None
 
     def _near(self, a, b):
         """two hits close enough on the lekku to paint straight from one to the other (a chord this short follows the surface)"""
@@ -825,7 +865,7 @@ class MarkingsWindow(QMainWindow):
         return self._walk(a, mid, depth + 1) + self._walk(mid, b, depth + 1)
 
     def on_stroke_end(self):
-        self.last_hit = None; self._filled = False
+        self.last_hit = None; self._filled = False; self._last_brush = None; self._mirror_end = None
         if self._in_op: self.undo.end(); self._in_op = False; self._undo_btns()
         if self.stroke_timer.isActive(): self.stroke_timer.stop(); self.stroke_redraw(final=True)   # the last dabs now; the sharp version half a second later
 

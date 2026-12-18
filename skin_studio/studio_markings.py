@@ -584,19 +584,24 @@ def where(uv):
 # ----------------------------------------------------------------------------------------------------------------------------- command line
 # ----------------------------------------------------------------------------------------------------------------------------- the paint tools (11-24)
 _TOOL_CACHE = {}
+import threading as _threading
+_TOOL_LOCK = _threading.RLock()
 
 
 def _tool_cache(layer, what, make):
     """per layer mesh (a style) and size: the tools' helper arrays, kept for the last two styles. Each entry holds the style's own triangle array and is
     used only for that very array (11-24: keyed by its id alone, a newly loaded style could take a freed style's id and get that style's maps - the
     brush, mirror and fill on the wrong texels; and the 13 helpers of one style overflowed the old limit of 12, so they were rebuilt again and again)"""
-    T_ = layer["T"]; k = id(T_); e = _TOOL_CACHE.get(k)
-    if e is None or e[0] is not T_:
-        while len(_TOOL_CACHE) >= 2: _TOOL_CACHE.pop(next(iter(_TOOL_CACHE)))
-        e = _TOOL_CACHE[k] = (T_, {})
-    elif next(reversed(_TOOL_CACHE)) != k: _TOOL_CACHE[k] = _TOOL_CACHE.pop(k)                  # the most recent style last
-    if what not in e[1]: e[1][what] = make()
-    return e[1][what]
+    T_ = layer["T"]; k = id(T_)
+    with _TOOL_LOCK:                                                                             # (12-17: the brush's arrays are also made in a background thread)
+        e = _TOOL_CACHE.get(k)
+        if e is None or e[0] is not T_:
+            while len(_TOOL_CACHE) >= 2: _TOOL_CACHE.pop(next(iter(_TOOL_CACHE)))
+            e = _TOOL_CACHE[k] = (T_, {})
+        elif next(reversed(_TOOL_CACHE)) != k: _TOOL_CACHE[k] = _TOOL_CACHE.pop(k)              # the most recent style last
+        if what in e[1]: return e[1][what]
+    v = make()                                                                                   # (outside the lock: both threads may make it once)
+    with _TOOL_LOCK: return e[1].setdefault(what, v)
 
 
 def layer_weld(layer):
@@ -715,53 +720,119 @@ def _seg_dist(X, p0, p1):
 CRACK = 8                                            # texels (layer size) the 3D brush reaches into unowned texels beside a triangle
 
 
-def stamp3d(layer, layers, p0, p1, radius, hardness=0.6, target=0, erase=False, on_box=None, dabs=None):
+def _tri_pack(layer, W, H):
+    """per triangle, float32 in one row (one gather per texel instead of six, 12-17): picture corner a (2), picture -> barycentric (4), 3D corner (3),
+    edges (3 + 3), texels per unit (1)"""
+    def make():
+        a, Ui, P0, E1, E2, dens, M, stretch = _tri_affine(layer, W, H)
+        return np.ascontiguousarray(np.c_[a, Ui.reshape(-1, 4), P0, E1, E2, dens], np.float32)
+    return _tool_cache(layer, ("pack", W, H), make)
+
+
+def _crack_map(layer, W, H, build=True):
+    """the unowned texels within CRACK of a triangle (the cracks between a physics mesh's pieces) and the owned texel nearest to each, for the whole layer
+    (12-17: a distance transform per dab took a fifth of the brush's time) -> (targets, sources): sorted flat indices. build=False: None until made"""
+    def make():
+        from scipy import ndimage as ndi
+        tid = tri_map(layer, W, H); tg, sr = [], []; B = 512
+        for y0 in range(0, H, B):
+            a, b = max(0, y0 - CRACK - 1), min(H, y0 + B + CRACK + 1); hole = tid[a:b] == -1
+            if not hole.any(): continue
+            dist, (iy, ix) = ndi.distance_transform_edt(hole, return_indices=True)
+            ys, xs = np.nonzero(hole & (dist <= CRACK)); keep = (ys + a >= y0) & (ys + a < y0 + B); ys, xs = ys[keep], xs[keep]
+            if not len(ys): continue
+            tg.append((ys + a).astype(np.int64) * W + xs); sr.append((iy[ys, xs] + a).astype(np.int64) * W + ix[ys, xs])
+        if not tg: return np.zeros(0, np.int64), np.zeros(0, np.int64)
+        return np.concatenate(tg), np.concatenate(sr)                                             # (row bands in order: already sorted)
+    if not build:
+        with _TOOL_LOCK: e = _TOOL_CACHE.get(id(layer["T"])); return e[1].get(("crack", W, H)) if e is not None and e[0] is layer["T"] else None
+    return _tool_cache(layer, ("crack", W, H), make)
+
+
+def warm_brush(layer, W=LAYER_W, H=LAYER_H):
+    """make the brush's helper arrays (run in the background when a style loads, 12-17: the first stroke waited ~2 s for them)"""
+    _paint_index(layer); tri_map(layer, W, H); _tri_pack(layer, W, H); _crack_map(layer, W, H)
+
+
+def stamp3d(layer, layers, p0, p1, radius, hardness=0.6, target=0, erase=False, on_box=None, dabs=None, behind=False):
     """the brush measured ON THE LEKKU (11-24): every texel whose spot on the lekku lies within `radius` (units) of the segment p0-p1 is painted, in
     whichever triangle and piece of the picture it is. A round dab in the picture was wrong where the layout is stretched or cut (slivers stayed unpainted,
     strokes broke at seams). Texels no triangle owns (the cracks between a physics mesh's pieces, sampled at their edges) take the nearest triangle's.
     layers = (paint, erase) uint8 at the layer size; target 0 = paint, 1 = negative (it is taken out of the other one); erase = the eraser (out of both).
-    on_box(box) is called before anything changes (undo); dabs: a list that gets each (box, dab) (the live mirror). -> the changed box or None"""
+    on_box(box) is called before anything changes (undo); dabs: a list that gets each (box, dab) (the live mirror). behind=True: the previous dab of this
+    stroke ended at p0 with the same brush, so triangles wholly behind p0 are skipped (they already hold at least this dab's values). -> the changed box or None
+    12-17 (speed, ~5x): triangles whose every corner is inside the brush's full-strength core are filled without per-texel work, the rest in float32 with one
+    gather, and the crack texels come from a map made once per style."""
     tree, Cn, R = _paint_index(layer); p0 = np.asarray(p0, np.float64); p1 = np.asarray(p1, np.float64)
     near = np.asarray(tree.query_ball_point((p0 + p1) / 2.0, radius + np.linalg.norm(p1 - p0) / 2.0 + float(R.max()) + 1e-6), np.int64)
     if not len(near): return None
     near = near[_seg_dist(Cn[near], p0, p1) - R[near] <= radius + 1e-6]
     if not len(near): return None
-    H, W = layers[0].shape; tid = tri_map(layer, W, H); a, Ui, P0, E1, E2, dens, M, stretch = _tri_affine(layer, W, H)
+    H, W = layers[0].shape; tid = tri_map(layer, W, H); a, Ui, P0, E1, E2, dens, M, stretch = _tri_affine(layer, W, H); pk = _tri_pack(layer, W, H)
+    T = np.asarray(layer["T"], np.int64); Pm = np.asarray(layer["P"], np.float64); dv = p1 - p0; L2 = float(dv @ dv)
+    corners = Pm[T[near]]                                                                         # (n, 3 corners, 3)
+    if behind and L2 > 1e-12:                                                                     # wholly behind the stroke's start: already painted as strongly
+        ahead = ((corners - p0) @ dv > 0.0).any(1); near = near[ahead]; corners = corners[ahead]
+        if not len(near): return None
+    hard = hardness >= 0.999; h = min(max(hardness, 0.0), 0.99)
+    cd = _seg_dist(corners.reshape(-1, 3), p0, p1).reshape(-1, 3).max(1)                          # the distance is convex: its largest value is at a corner
+    core = cd <= (radius - 0.5 / np.maximum(dens[near], 1e-9) if hard else h * radius) - 1e-6    # full strength everywhere in the triangle
     ends = a[near][:, None, :] + np.einsum("nij,nkj->nki", M[near], np.stack([p0, p1])[None, :, :] - P0[near][:, None, :])   # the segment's ends in each picture
     g = radius * stretch[near] + CRACK + 2
     bx = np.c_[np.floor(ends[:, :, 0].min(1) - g), np.floor(ends[:, :, 1].min(1) - g), np.ceil(ends[:, :, 0].max(1) + g) + 1, np.ceil(ends[:, :, 1].max(1) + g) + 1]
-    T = np.asarray(layer["T"], np.int64); Q = np.asarray(layer["UV"], np.float64)[T[near]] * [W, H]                      # ... within each triangle's own box
+    Q = np.asarray(layer["UV"], np.float64)[T[near]] * [W, H]                                     # ... within each triangle's own box
     bx = np.c_[np.maximum(bx[:, 0], Q[:, :, 0].min(1) - CRACK - 1), np.maximum(bx[:, 1], Q[:, :, 1].min(1) - CRACK - 1),
                np.minimum(bx[:, 2], Q[:, :, 0].max(1) + CRACK + 2), np.minimum(bx[:, 3], Q[:, :, 1].max(1) + CRACK + 2)]
     bx = np.c_[np.clip(bx[:, 0], 0, W), np.clip(bx[:, 1], 0, H), np.clip(bx[:, 2], 0, W), np.clip(bx[:, 3], 0, H)].astype(np.int64)
     keep = (bx[:, 2] > bx[:, 0]) & (bx[:, 3] > bx[:, 1])
     if not keep.any(): return None
-    bx = bx[keep]; nset = np.zeros(len(R), bool); nset[near[keep]] = True
-    boxes = []                                                                                    # the triangles' boxes, merged where they overlap (few per dab)
-    for b_ in bx[np.argsort(bx[:, 0])]:
-        for k, c in enumerate(boxes):
-            if b_[0] <= c[2] and b_[2] >= c[0] and b_[1] <= c[3] and b_[3] >= c[1]: boxes[k] = [min(c[0], b_[0]), min(c[1], b_[1]), max(c[2], b_[2]), max(c[3], b_[3])]; break
-        else: boxes.append(list(b_))
+    bx = bx[keep]; state = np.zeros(len(R), np.int8); state[near[keep]] = np.where(core[keep], 2, 1)   # 1 = per texel, 2 = full strength
+    ch = layer_charts(layer)[near[keep]]; order = np.argsort(ch, kind="stable"); st_ = np.r_[0, np.nonzero(np.diff(ch[order]))[0] + 1]; b_ = bx[order]
+    boxes = np.c_[np.minimum.reduceat(b_[:, 0], st_), np.minimum.reduceat(b_[:, 1], st_), np.maximum.reduceat(b_[:, 2], st_), np.maximum.reduceat(b_[:, 3], st_)].tolist()
+                                                                                                  # one box per piece of the picture the triangles lie in (12-17:
+                                                                                                  # merging them one by one cost ~10 ms at big brushes; pieces whose
+                                                                                                  # boxes overlap redo the overlap - painting is idempotent)
     out = (min(c[0] for c in boxes), min(c[1] for c in boxes), max(c[2] for c in boxes), max(c[3] for c in boxes))
     if on_box: on_box(out)
-    hard = hardness >= 0.999; h = min(max(hardness, 0.0), 0.99)
-    from scipy import ndimage as ndi
+    crack = _crack_map(layer, W, H, build=False)
+    nk = near[keep]; loc = np.zeros(len(R), np.int32); loc[nk] = np.arange(len(nk), dtype=np.int32)   # per near triangle: its row in this dab's table
+    W0, e1, e2 = P0[nk] - p0, E1[nk], E2[nk]                                                     # the spot X = P0 + l1 E1 + l2 E2, from p0: |X - p0|^2 and (X - p0).dv
+    tab = np.ascontiguousarray(np.c_[a[nk], Ui[nk].reshape(-1, 4), W0 @ dv, e1 @ dv, e2 @ dv, (W0 * W0).sum(1), 2 * (W0 * e1).sum(1), 2 * (W0 * e2).sum(1),
+                                     (e1 * e1).sum(1), 2 * (e1 * e2).sum(1), (e2 * e2).sum(1), dens[nk]], np.float32)   # are quadratic in l1, l2 (12-17: no 3D
+    r32 = np.float32(radius); L2f = np.float32(L2)                                               # spot per texel, ~3x faster)
     for x0, y0, x1, y1 in boxes:
-        tb = tid[y0:y1, x0:x1].copy(); hole = tb == -1; tb[(tb >= 0) & ~nset[np.maximum(tb, 0)]] = -2   # other triangles: far away (never painted)
-        ys, xs = np.nonzero(tb >= 0)
-        if not len(ys): continue
-        t = tb[ys, xs]; rel = np.c_[xs + x0 + 0.5, ys + y0 + 0.5] - a[t]
-        l = _clamp_bary(np.einsum("nij,nj->ni", Ui[t], rel)); X = P0[t] + l[:, :1] * E1[t] + l[:, 1:] * E2[t]
-        d = _seg_dist(X, p0, p1)
-        if hard: al = np.clip((radius - d) * dens[t] + 0.5, 0.0, 1.0)                              # a one-texel anti-aliased edge
-        else: al = np.clip((1.0 - d / max(radius, 1e-9)) / (1.0 - h), 0.0, 1.0); al = al * al * (3 - 2 * al)
-        on = al > 0
-        if not on.any(): continue
-        dab = np.zeros(tb.shape, np.uint8); dab[ys[on], xs[on]] = np.rint(al[on] * 255).astype(np.uint8)
-        if hole.any():                                                                             # unowned texels beside it (the cracks between a physics
-            dist, (iy, ix) = ndi.distance_transform_edt(hole, return_indices=True)                 # mesh's pieces) take the paint of their NEAREST owned
-            dab = np.where(hole & (dist <= CRACK), dab[iy, ix], dab)                               # texel only (11-24: grown from any side, paint crossed a
-                                                                                                   # cut and showed faintly at the far triangle's edge)
+        tb = tid[y0:y1, x0:x1]; st = state[np.maximum(tb, 0)]; st[tb < 0] = 0
+        dab = np.zeros(tb.shape, np.uint8); dab[st == 2] = 255
+        ys, xs = np.nonzero(st == 1)
+        if len(ys):
+            q = tab[loc[tb[ys, xs]]]                                                              # (m, 16) float32
+            px = xs.astype(np.float32) + np.float32(x0 + 0.5) - q[:, 0]; py = ys.astype(np.float32) + np.float32(y0 + 0.5) - q[:, 1]
+            l1 = q[:, 2] * px + q[:, 3] * py; l2 = q[:, 4] * px + q[:, 5] * py
+            out_ = (l1 < 0) | (l2 < 0) | (l1 + l2 > 1)
+            if out_.any():                                                                        # off the triangle (its drawn edge): the edge's spot
+                c1, c2 = np.maximum(l1[out_], 0), np.maximum(l2[out_], 0); sm = np.maximum(c1 + c2, 1.0); l1[out_], l2[out_] = c1 / sm, c2 / sm
+            VV = q[:, 9] + l1 * (q[:, 10] + l1 * q[:, 12] + l2 * q[:, 13]) + l2 * (q[:, 11] + l2 * q[:, 14])   # |X - p0|^2
+            if L2 > 1e-12:
+                Vd = q[:, 6] + l1 * q[:, 7] + l2 * q[:, 8]; t_ = np.clip(Vd / L2f, 0.0, 1.0); VV -= t_ * (2.0 * Vd - t_ * L2f)   # - the part along the segment
+            d = np.sqrt(np.maximum(VV, 0.0))
+            if hard: al = np.clip((r32 - d) * q[:, 15] + 0.5, 0.0, 1.0)                          # a one-texel anti-aliased edge
+            else: al = np.clip((1.0 - d / max(radius, 1e-9)) / (1.0 - h), 0.0, 1.0); al = al * al * (3 - 2 * al)
+            dab[ys, xs] = np.rint(al * 255).astype(np.uint8)
+        if not dab.any(): continue
+        hole = tb == -1
+        if hole.any():                                                                             # unowned texels beside it take the paint of their NEAREST
+            if crack is not None:                                                                  # owned texel only (11-24: grown from any side, paint crossed a
+                tg, sr = crack                                                                     # cut and showed faintly at the far triangle's edge)
+                rows = np.arange(y0, y1, dtype=np.int64) * W; lo = np.searchsorted(tg, rows + x0); hi = np.searchsorted(tg, rows + x1)
+                ln = hi - lo; m_ = ln > 0
+                if m_.any():
+                    lo_, ln = lo[m_], ln[m_]; sel = np.repeat(lo_ - np.r_[0, np.cumsum(ln)[:-1]], ln) + np.arange(int(ln.sum())); t_, s_ = tg[sel], sr[sel]
+                    sy, sx = s_ // W - y0, s_ % W - x0; inb = (sy >= 0) & (sy < y1 - y0) & (sx >= 0) & (sx < x1 - x0)
+                    v_ = np.zeros(len(t_), np.uint8); v_[inb] = dab[sy[inb], sx[inb]]; dab[t_ // W - y0, t_ % W - x0] = v_
+            else:
+                from scipy import ndimage as ndi
+                dist, (iy, ix) = ndi.distance_transform_edt(hole, return_indices=True)
+                dab = np.where(hole & (dist <= CRACK), dab[iy, ix], dab)
         sl = np.s_[y0:y1, x0:x1]
         if dabs is not None: dabs.append(((x0, y0, x1, y1), dab))
         if erase:
